@@ -469,13 +469,18 @@ registerModule("redeemCode", "兑换码", async ({ session, log, signal, opts, c
 
   const accId = Number(account?.id ?? 0);
   const maxFail = Number(cfg?.redeem_code?.max_fail ?? RC.DEFAULT_MAX_FAIL) || RC.DEFAULT_MAX_FAIL;
-  const pending = accId ? RC.unusedCodesForAccount(accId, maxFail) : [];
+  const allPending = accId ? RC.unusedCodesForAccount(accId, maxFail) : [];
+  // 每轮上限：新账号首次面对整张历史码表时逐个试会触发会话失效/登录频控
+  // （2026-12-20 account2 首轮试 127 码后 code=5000）。码表已按新→旧排序，
+  // 每轮只试最新一批，剩下的下轮继续。
+  const perRound = Math.max(1, Number(cfg?.redeem_code?.max_per_round ?? 15) || 15);
+  const pending = allPending.slice(0, perRound);
   if (!pending.length) {
     const view = accId ? RC.listForAccount(accId).summary : null;
     log(`[redeemCode] 无待兑换码${view ? `（码表 ${view.total} 个：成功 ${view.success} / 已领过 ${view.already_used} / 失败 ${view.failed}）` : "（码表为空，先同步上游）"}`);
     return;
   }
-  log(`[redeemCode] 待兑换 ${pending.length} 个码`);
+  log(`[redeemCode] 待兑换 ${allPending.length} 个码，本轮试最新 ${pending.length} 个`);
 
   let okN = 0, usedN = 0, failN = 0;
   const errStat = new Map(); // 错误码 → 次数，跑完汇总一行，便于一眼看出是不是整批码都无效
