@@ -574,7 +574,10 @@ const server = http.createServer(async (req, res) => {
       const RC = require("./lib/redeemcodes");
       const all = RC.S.allCodes.all();
       return send(res, 200, {
-        codes: all.map((c) => ({ id: c.id, code: c.code, source_id: c.source_id, created_at: c.source_created_at, synced_at: c.synced_at })),
+        codes: all.map((c) => ({ id: c.id, code: c.code, source_id: c.source_id, created_at: c.source_created_at, synced_at: c.synced_at,
+          kind: c.kind || "unknown", source: c.source || null,
+          expires_at: c.expires_at != null ? new Date(Number(c.expires_at)).toISOString() : null,
+          expired: RC.isExpiredRow(c) })),
         total: all.length,
         source: RC.sourceConfig(),
         sync: RC.syncState(),

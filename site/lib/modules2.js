@@ -452,6 +452,8 @@ registerModule("redeemCode", "兑换码", async ({ session, log, signal, opts, c
     WC.startLiveScanner(session, account?.id, log);
     const scan = await WC.scanWorldChat(session, log);
     if (scan) log(`[worldChat] 扫描 ${scan.rooms} 个世界频道房，消息 ${scan.messages} 条，新码 ${scan.added.length} 个`);
+    // 码表全局共享：另一个账号先入库的码本账号也要试（shouldTry 按本账号状态过滤）
+    if (scan?.accepted?.length) await WC.redeemCodesNow(session, account?.id, scan.accepted, log);
   } catch (e) {
     if (isCriticalSessionError(e)) throw e;
     log(`[worldChat] 扫描失败（不影响兑换）：${String(e.message || e).slice(0, 80)}`);
@@ -477,7 +479,7 @@ registerModule("redeemCode", "兑换码", async ({ session, log, signal, opts, c
   const pending = allPending.slice(0, perRound);
   if (!pending.length) {
     const view = accId ? RC.listForAccount(accId).summary : null;
-    log(`[redeemCode] 无待兑换码${view ? `（码表 ${view.total} 个：成功 ${view.success} / 已领过 ${view.already_used} / 失败 ${view.failed}）` : "（码表为空，先同步上游）"}`);
+    log(`[redeemCode] 无待兑换码${view ? `（码表 ${view.total} 个：成功 ${view.success} / 已领过 ${view.already_used} / 失败 ${view.failed} / 已过期不试 ${view.expired}）` : "（码表为空）"}`);
     return;
   }
   log(`[redeemCode] 待兑换 ${allPending.length} 个码，本轮试最新 ${pending.length} 个`);

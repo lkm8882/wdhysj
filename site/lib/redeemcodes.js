@@ -7,36 +7,106 @@
  *
  * 数据源：本地码表。2026-12-20 起移除第三方站点同步，改为自有收集：
  * TapTap 官方「花园周礼包」公开帖自动抓取（redeemcollect.js，低频），
- * 直播口播码（每晚 19-22 点、约 15 分钟有效）无公开页，人工导入。
+ * 世界频道只读扫描抓直播码（worldchat.js），也可后台手动导入。
+ *
+ * 按有效期分类（kind），过期码不再试（2026-12-20 用户要求）：
+ *   long    长期码：游戏内长期有效，expires_at = NULL，永不过期
+ *   weekly  周码：TapTap 周礼包（周三发码），有效期至发布日 +6 天 23:59（北京时间）
+ *   hourly  小时码：直播码（每晚 19-22 点）。官方说法 20/21/22 点码约 15 分钟、
+ *           19 点码较长；但实测记录里 19-22 点码次日上午仍兑换成功过
+ *           （2026-10-25 晚间 4 个码次日 09:15 全部成功），次日中午后则全回 333。
+ *           故过期点取「抓取次日北京时间 12:00」：不漏兑，又不拿过期码反复试。
+ *   unknown 未知：手动导入/历史遗留无法判定的，抓取/导入后 30 天过期。
+ * 历史码表按来源与入库时间推断分类（见 classifyLegacy），
+ * 有「入库 7 天后仍兑换成功」实证的直接判 long。
  *
  * 本模块只负责「码表 + 每个账号的尝试结果」的持久化与查询；
  * 真正调用游戏 redeem.useCode 在 modules2.js 的 redeemCode 模块里。
  */
 const { db, now, getSetting, setSetting } = require("./db");
-require("./schema2"); // 确保 game_redeem_codes / game_redeem_attempts 已建表
+require("./schema2"); // 确保 game_redeem_codes / game_redeem_attempts 已建表（含 kind/source/expires_at 迁移）
 
 /* ---------------- 本地码表（无第三方数据源） ---------------- */
 const DEFAULT_SYNC_MINUTES = 360;
-/** 同一个码对同一个账号连续失败几次后放弃（服务端回 333/335 这类永久无效码） */
+/** 同一个码对同一个账号连续失败几次后放弃（服务端回 333 这类可能未生效的码） */
 const DEFAULT_MAX_FAIL = 3;
+const KINDS = ["long", "weekly", "hourly", "unknown"];
+const UNKNOWN_TTL_MS = 30 * 24 * 3600 * 1000;
 
 function sourceConfig() {
   return { base: "https://www.taptap.cn/app/739104/topic?type=official", account: "TapTap官方", token: "", local: false, official: true };
 }
 
+/* ---------------- 北京时间工具（服务器 TZ 可能不是上海，显式换算） ---------------- */
+const BJ_OFFSET = 8 * 3600 * 1000;
+function beijingParts(ms) {
+  const d = new Date(ms + BJ_OFFSET);
+  return { y: d.getUTCFullYear(), mo: d.getUTCMonth(), day: d.getUTCDate(), h: d.getUTCHours(), dow: d.getUTCDay() };
+}
+/** 北京时间某日某时 -> epoch ms */
+function beijingTime(y, mo, day, h, mi = 0, s = 0) {
+  return Date.UTC(y, mo, day, h, mi, s) - BJ_OFFSET;
+}
+
+/** 按分类算过期时刻（epoch ms）；long 返回 null（永不过期） */
+function expiryFor(kind, createdMs) {
+  if (kind === "long") return null;
+  const t = Number.isFinite(createdMs) ? createdMs : now();
+  if (kind === "weekly") {
+    // 周三发码、有效期至下周二 23:59（例 12-16 发码至 12-22）：发布日 +6 天日终
+    const p = beijingParts(t);
+    return beijingTime(p.y, p.mo, p.day + 6, 23, 59, 59);
+  }
+  if (kind === "hourly") {
+    // 直播码：抓取次日北京时间 12:00 过期（上午抓到的算当日 12:00）
+    const p = beijingParts(t);
+    return beijingTime(p.y, p.mo, p.day + (p.h >= 12 ? 1 : 0), 12, 0, 0);
+  }
+  return t + UNKNOWN_TTL_MS; // unknown
+}
+
+/**
+ * 推断分类。显式 kind 优先；其次来源（taptap=周码、worldchat=小时码）；
+ * 历史遗留码（第三方导入/手动）按入库时间推断：
+ *   北京时间 19-22 点入库 -> 直播小时码（历史码表 105/122 在此时段，与直播节奏吻合）
+ *   周三 9-12 点入库     -> TapTap 周礼包周码（实测周三约 10:30 发码）
+ *   其余                 -> unknown
+ */
+function classifyCode({ kind = null, source = null, createdMs = null } = {}) {
+  if (KINDS.includes(kind)) return kind;
+  if (source === "taptap") return "weekly";
+  if (source === "worldchat") return "hourly";
+  if (Number.isFinite(createdMs)) {
+    const p = beijingParts(createdMs);
+    if (p.h >= 19 && p.h <= 22) return "hourly";
+    if (p.dow === 3 && p.h >= 9 && p.h <= 12) return "weekly";
+  }
+  return "unknown";
+}
+
+function isExpiredRow(row, atMs = now()) {
+  return row != null && row.expires_at != null && Number(row.expires_at) <= atMs;
+}
+
 /* ---------------- 预处理语句 ---------------- */
 const S = {
   upsertCode: db.prepare(`
-    INSERT INTO game_redeem_codes(code, source_id, source_created_at, synced_at)
-    VALUES(?, ?, ?, ?)
+    INSERT INTO game_redeem_codes(code, source_id, source_created_at, synced_at, kind, source, expires_at)
+    VALUES(?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(code) DO UPDATE SET
-      source_id = COALESCE(excluded.source_id, game_redeem_codes.source_id),
-      source_created_at = COALESCE(excluded.source_created_at, game_redeem_codes.source_created_at),
-      synced_at = excluded.synced_at
+      source_id = COALESCE(game_redeem_codes.source_id, excluded.source_id),
+      source_created_at = COALESCE(game_redeem_codes.source_created_at, excluded.source_created_at),
+      synced_at = excluded.synced_at,
+      kind = CASE WHEN game_redeem_codes.kind IS NULL OR game_redeem_codes.kind = 'unknown'
+                  THEN excluded.kind ELSE game_redeem_codes.kind END,
+      source = COALESCE(game_redeem_codes.source, excluded.source),
+      expires_at = CASE WHEN game_redeem_codes.kind IS NULL OR game_redeem_codes.kind = 'unknown'
+                        THEN excluded.expires_at ELSE game_redeem_codes.expires_at END
   `),
   codeByCode: db.prepare("SELECT * FROM game_redeem_codes WHERE code = ?"),
   allCodes: db.prepare("SELECT * FROM game_redeem_codes ORDER BY COALESCE(source_created_at, '') DESC, id DESC"),
   countCodes: db.prepare("SELECT COUNT(*) AS n FROM game_redeem_codes"),
+  setClassification: db.prepare("UPDATE game_redeem_codes SET kind = ?, source = COALESCE(source, ?), expires_at = ? WHERE code = ?"),
 
   upsertAttempt: db.prepare(`
     INSERT INTO game_redeem_attempts(account_id, code, status, message, attempted_at, fail_count)
@@ -51,14 +121,61 @@ const S = {
   attemptOf: db.prepare("SELECT * FROM game_redeem_attempts WHERE account_id = ? AND code = ?"),
   deleteAttempt: db.prepare("DELETE FROM game_redeem_attempts WHERE account_id = ? AND code = ?"),
   clearAccountAttempts: db.prepare("DELETE FROM game_redeem_attempts WHERE account_id = ?"),
+  // 某码「入库 7 天后仍兑换成功」的实证（长期码判定）
+  lateSuccess: db.prepare(`
+    SELECT COUNT(*) AS n FROM game_redeem_attempts a
+    JOIN game_redeem_codes c ON c.code = a.code
+    WHERE a.code = ? AND a.status = 'success' AND a.account_id < 999990
+      AND c.source_created_at IS NOT NULL
+      AND a.attempted_at - CAST(strftime('%s', c.source_created_at) AS INTEGER) * 1000 > 7 * 24 * 3600 * 1000
+  `),
 };
+
+/* ---------------- 历史码表分类回填 / 清理统计 ---------------- */
+/**
+ * 给 kind 为空的历史码补分类与过期时刻；已分类但缺 expires_at 的补齐。
+ * 有晚成功实证的判 long。幂等，可重复跑。返回统计。
+ */
+function backfillClassification(atMs = now()) {
+  let filled = 0;
+  for (const row of S.allCodes.all()) {
+    const createdMs = Date.parse(row.source_created_at || "");
+    const created = Number.isFinite(createdMs) ? createdMs : Number(row.synced_at) || atMs;
+    if (!row.kind) {
+      let kind = classifyCode({ source: row.source, createdMs: created });
+      if (kind !== "long" && S.lateSuccess.get(row.code).n > 0) kind = "long";
+      S.setClassification.run(kind, row.source_id != null ? "legacy" : "manual", expiryFor(kind, created), row.code);
+      filled++;
+    } else if (row.kind !== "long" && row.expires_at == null) {
+      S.setClassification.run(row.kind, row.source, expiryFor(row.kind, created), row.code);
+      filled++;
+    }
+  }
+  return { filled, ...codeStats(atMs) };
+}
+
+/** 码表分类/过期统计 */
+function codeStats(atMs = now()) {
+  const byKind = { long: 0, weekly: 0, hourly: 0, unknown: 0 };
+  let expired = 0;
+  const rows = S.allCodes.all();
+  for (const r of rows) {
+    if (byKind[r.kind] != null) byKind[r.kind]++;
+    if (isExpiredRow(r, atMs)) expired++;
+  }
+  return { total: rows.length, by_kind: byKind, expired, active: rows.length - expired };
+}
+
+// 模块加载即回填一次（历史码表清理：过期码从此不再被试）
+try { backfillClassification(); } catch { /* 回填失败不阻塞托管，下次加载重试 */ }
 
 /* ---------------- 归一化 / 去重 ---------------- */
 const CODE_RE = /^[\u4e00-\u9fa5A-Za-z0-9]{2,40}$/; // 中文/字母/数字，2-40 字
 
 /**
- * 把上游 / 粘贴进来的数组归一化为 [{code, sourceId, createdAt}]。
- * 支持：{id, code, created_at} 对象数组，或纯字符串数组。
+ * 把上游 / 粘贴进来的数组归一化为 [{code, sourceId, createdAt, kind, source}]。
+ * 支持：{id, code, created_at, kind, source} 对象数组，或纯字符串数组。
+ * 手动导入长期码请带 kind:"long"，直播码 kind:"hourly"，周码 kind:"weekly"。
  */
 function normalizeCodes(raw) {
   const out = [];
@@ -70,22 +187,26 @@ function normalizeCodes(raw) {
     let code = "";
     let sourceId = null;
     let createdAt = null;
+    let kind = null;
+    let source = null;
     if (typeof it === "string") {
       code = it.trim();
     } else if (it && typeof it === "object") {
       code = String(it.code ?? it.cdkey ?? "").trim();
       sourceId = it.id != null ? Number(it.id) : null;
       createdAt = it.created_at ?? it.createdAt ?? null;
+      kind = KINDS.includes(it.kind) ? it.kind : null;
+      source = typeof it.source === "string" && it.source ? it.source.slice(0, 32) : null;
     }
     if (!code || !CODE_RE.test(code)) { invalid++; continue; }
     if (seen.has(code)) { dup++; continue; }
     seen.add(code);
-    out.push({ code, sourceId, createdAt });
+    out.push({ code, sourceId, createdAt, kind, source });
   }
   return { list: out, invalid, dup };
 }
 
-/** 批量写入码表，返回 {created, updated, skipped_duplicate, skipped_invalid} */
+/** 批量写入码表（自动分类+算过期；已存在的码保留最早入库时间与既有分类），返回统计 */
 function upsertCodes(raw) {
   const { list, invalid, dup } = normalizeCodes(raw);
   const t = now();
@@ -93,7 +214,13 @@ function upsertCodes(raw) {
   let updated = 0;
   for (const c of list) {
     const exists = S.codeByCode.get(c.code);
-    S.upsertCode.run(c.code, c.sourceId, c.createdAt, t);
+    const createdMs = Date.parse(c.createdAt || "");
+    const baseMs = Number.isFinite(createdMs) ? createdMs : t;
+    const kind = classifyCode({ kind: c.kind, source: c.source, createdMs: baseMs });
+    S.upsertCode.run(
+      c.code, c.sourceId, c.createdAt, t,
+      kind, c.source || (c.sourceId != null ? "legacy" : "manual"), expiryFor(kind, baseMs),
+    );
     if (exists) updated++;
     else created++;
   }
@@ -102,10 +229,9 @@ function upsertCodes(raw) {
 
 /* ---------------- 官方渠道自有收集（TapTap 官方周礼包） ---------------- */
 /**
- * 从 TapTap 官方公开帖抓「兑换码：XXX」入库。低频调用（定时器 6 小时，
- * 模块内 syncIfStale 节流）。REDEEM_COLLECT=0 可关闭（测试/离线）。
+ * 从 TapTap 官方公开帖抓「兑换码：XXX」入库（kind=weekly）。
+ * 低频调用（定时器 6 小时，模块内 syncIfStale 节流）。REDEEM_COLLECT=0 可关闭。
  * 抓取失败不抛错：报告本地码表状态，下一周期重试。
- * 直播口播码无公开页，仍走 /api/admin/game-redeem-codes/import 人工导入。
  */
 async function syncLatest() {
   if (process.env.REDEEM_COLLECT === "0") {
@@ -118,7 +244,9 @@ async function syncLatest() {
     const { fetchOfficialCodes } = require("./redeemcollect");
     const { codes, errors } = await fetchOfficialCodes();
     const before = new Set(S.allCodes.all().map((c) => c.code));
-    const summary = upsertCodes(codes.map((code) => ({ code, created_at: new Date().toISOString() })));
+    const summary = upsertCodes(codes.map((code) => ({
+      code, created_at: new Date().toISOString(), kind: "weekly", source: "taptap",
+    })));
     const added = codes.filter((c) => !before.has(c));
     const r = {
       ok: errors.length === 0 || codes.length > 0,
@@ -140,13 +268,6 @@ async function syncLatest() {
 let lastFetchAt = 0;
 let inflight = null;
 
-/**
- * 距上次拉取超过 maxAgeMs 才真去拉，且同一时刻只有一个请求在飞。
- *
- * 为什么需要：定时器是 30 分钟一次，但上游可能刚放码。
- * 每个账号开跑前都拉一次上游太浪费（N 账号 × 每轮），所以节流 + 单飞。
- * @returns {Promise<object|null>} null = 刚拉过，跳过
- */
 async function syncIfStale(maxAgeMs = 5 * 60 * 1000) {
   if (inflight) return inflight;
   if (Date.now() - lastFetchAt < maxAgeMs) return null;
@@ -173,6 +294,7 @@ function syncState() {
     interval_minutes: Number(getSetting("redeem_sync_minutes", String(DEFAULT_SYNC_MINUTES))) || DEFAULT_SYNC_MINUTES,
     auto_sync: process.env.REDEEM_COLLECT !== "0",
     source: sourceConfig(),
+    codes: codeStats(),
   };
 }
 
@@ -181,14 +303,6 @@ let autoTimer = null;
 let autoFirstTimer = null;
 let lastAutoResult = null;
 
-/**
- * 启动自动同步。
- *
- * 「推送到每个账户」不需要逐个下发：码表是全局共享的，账号侧只存自己的尝试结果，
- * 所以码一入库，所有账号的 unusedCodesForAccount() 下一轮就会带上它 —— 挂机跑一轮就兑了。
- *
- * @param {(line:string)=>void} [log]
- */
 function startAutoSync(log = () => {}) {
   stopAutoSync();
   if (process.env.REDEEM_COLLECT === "0") {
@@ -204,7 +318,7 @@ function startAutoSync(log = () => {}) {
   // 启动后 1 分钟先收一次（周礼包周三发码，7 天有效，不必高频），之后每 interval 分钟
   autoFirstTimer = setTimeout(run, 60 * 1000);
   autoTimer = setInterval(run, minutes * 60 * 1000);
-  log(`[redeem] 官方收集已启动：TapTap 官方周礼包，每 ${minutes} 分钟检查一次；直播码请人工导入`);
+  log(`[redeem] 官方收集已启动：TapTap 官方周礼包，每 ${minutes} 分钟检查一次；直播码由世界频道扫描自动抓`);
   return { stop: stopAutoSync };
 }
 
@@ -221,72 +335,98 @@ const normStatus = (s) => {
   return null;
 };
 
+/** 失败是否永久（该账号不用再试）：331 码无效/不属于本区服、335 已被使用或已过期 */
+function isPermanentFail(attempt) {
+  if (!attempt || attempt.status !== "failed") return false;
+  return /code[=:]?\s*(331|335)\b|已过期|已被使用/.test(String(attempt.message || ""));
+}
+
+/** 某账号对某码现在还值不值得试（过期/成功/已领/永久失败/失败到上限都不试） */
+function shouldTry(accountId, code, maxFail = DEFAULT_MAX_FAIL, atMs = now()) {
+  const row = S.codeByCode.get(code);
+  if (!row || isExpiredRow(row, atMs)) return false;
+  const a = S.attemptOf.get(accountId, code);
+  if (!a) return true;
+  if (a.status === "success" || a.status === "already_used") return false;
+  if (a.status === "failed") return !isPermanentFail(a) && Number(a.fail_count || 0) < maxFail;
+  return true;
+}
+
 /**
- * 某账号的码表视图：每个码附带该账号的尝试状态。
+ * 某账号的码表视图：每个码附带分类、过期时刻与该账号的尝试状态。
  * attempt_status: null=未尝试 / success=兑换成功 / already_used=已领过 / failed=失败
  */
-function listForAccount(accountId) {
+function listForAccount(accountId, atMs = now()) {
   const codes = S.allCodes.all();
   const att = new Map(S.attemptsOfAccount.all(accountId).map((a) => [a.code, a]));
   const rows = codes.map((c) => {
     const a = att.get(c.code);
+    const expired = isExpiredRow(c, atMs);
     return {
       id: c.id,
       code: c.code,
+      kind: c.kind || "unknown",
+      source: c.source || null,
       created_at: c.source_created_at || null,
+      expires_at: c.expires_at != null ? new Date(Number(c.expires_at)).toISOString() : null,
+      expired,
       attempt_status: a ? normStatus(a.status) : null,
       attempt_message: a ? a.message : null,
       attempted_at: a ? new Date(a.attempted_at).toISOString() : null,
       fail_count: a ? Number(a.fail_count || 0) : 0,
-      // 这个账号还会不会去试：success/already_used 永不再试，failed 到上限也放弃
-      will_retry: !a
-        || (a.status === "failed" && Number(a.fail_count || 0) < DEFAULT_MAX_FAIL),
+      will_retry: !expired && (!a
+        || (a.status === "failed" && !isPermanentFail(a) && Number(a.fail_count || 0) < DEFAULT_MAX_FAIL)),
     };
   });
   const summary = {
     total: rows.length,
-    unused: rows.filter((r) => !r.attempt_status || r.attempt_status === "failed").length,
+    unused: rows.filter((r) => !r.expired && (!r.attempt_status || r.attempt_status === "failed")).length,
     success: rows.filter((r) => r.attempt_status === "success").length,
     already_used: rows.filter((r) => r.attempt_status === "already_used").length,
     failed: rows.filter((r) => r.attempt_status === "failed").length,
+    expired: rows.filter((r) => r.expired).length,
     will_retry: rows.filter((r) => r.will_retry).length,
+    by_kind: codeStats(atMs).by_kind,
   };
   return { codes: rows, summary };
 }
 
 /**
- * 某账号还值得尝试的码。
- *
- *   success / already_used → 永不再试（用户要求：已经使用的下次就不使用了）
- *   从没试过              → 试
- *   failed               → 连续失败 < maxFail 才试，超了就放弃
- *
- * 为什么要 maxFail：服务端对「该账号永久无效」的码回 333/335，
- * 没有上限的话每轮都重撞一次，白费请求还刷日志。
+ * 某账号还值得尝试的码（新→旧）：
+ *   过期（expires_at 已过）        → 不试
+ *   success / already_used        → 永不再试
+ *   failed 且 331/335 永久失败     → 不再试
+ *   failed 且连续失败 < maxFail    → 试（333 未生效的码可能之后生效，过期后自动停）
+ *   从没试过                       → 试（仅未过期码，新账号不再逐个试历史过期码）
  */
-function unusedCodesForAccount(accountId, maxFail = DEFAULT_MAX_FAIL) {
+function unusedCodesForAccount(accountId, maxFail = DEFAULT_MAX_FAIL, atMs = now()) {
   const att = new Map(S.attemptsOfAccount.all(accountId).map((a) => [a.code, a]));
   return S.allCodes.all()
     .filter((c) => {
+      if (isExpiredRow(c, atMs)) return false;
       const a = att.get(c.code);
       if (!a) return true;
       if (a.status === "success" || a.status === "already_used") return false;
-      if (a.status === "failed") return Number(a.fail_count || 0) < maxFail;
+      if (a.status === "failed") return !isPermanentFail(a) && Number(a.fail_count || 0) < maxFail;
       return true;
     })
-    .map((c) => ({ code: c.code }));
+    .map((c) => ({ code: c.code, kind: c.kind || "unknown", expires_at: c.expires_at }));
 }
 
 /**
  * 记录一次尝试。
- * failed 会累加 fail_count（到上限后不再重试）；success / already_used 把计数清零。
+ * failed 会累加 fail_count（到上限后不再重试）；331/335 永久失败直接拉满计数；
+ * success / already_used 把计数清零。
  */
 function recordAttempt(accountId, code, status, message) {
   const prev = S.attemptOf.get(accountId, code);
   // 已成功/已领过不被后续失败覆盖（后台扫描与模块可能并发兑同一码）
   if (prev && (prev.status === "success" || prev.status === "already_used") && status === "failed") return;
   const prevFail = Number(prev?.fail_count || 0);
-  const failCount = status === "failed" ? prevFail + 1 : 0;
+  let failCount = status === "failed" ? prevFail + 1 : 0;
+  if (status === "failed" && isPermanentFail({ status, message })) {
+    failCount = Math.max(failCount, DEFAULT_MAX_FAIL);
+  }
   S.upsertAttempt.run(accountId, code, status, String(message || "").slice(0, 300), now(), failCount);
 }
 
@@ -298,5 +438,7 @@ module.exports = {
   S, sourceConfig, normalizeCodes, upsertCodes, syncLatest, syncIfStale,
   listForAccount, unusedCodesForAccount, recordAttempt, clearAttempt,
   syncState, startAutoSync, stopAutoSync,
-  DEFAULT_SYNC_MINUTES, DEFAULT_MAX_FAIL,
+  classifyCode, expiryFor, isExpiredRow, isPermanentFail, shouldTry,
+  backfillClassification, codeStats,
+  DEFAULT_SYNC_MINUTES, DEFAULT_MAX_FAIL, KINDS,
 };

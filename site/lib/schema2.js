@@ -266,4 +266,14 @@ if (!hasColumn("game_redeem_attempts", "fail_count")) {
   db.exec("ALTER TABLE game_redeem_attempts ADD COLUMN fail_count INTEGER NOT NULL DEFAULT 0");
 }
 
+/* kind/source/expires_at：兑换码按有效期分类（long 长期 / weekly 周码 /
+ * hourly 直播小时码 / unknown 未知），过期码不再试（见 redeemcodes.js）。 */
+for (const [col, ddl] of [
+  ["kind", "ALTER TABLE game_redeem_codes ADD COLUMN kind TEXT"],
+  ["source", "ALTER TABLE game_redeem_codes ADD COLUMN source TEXT"],
+  ["expires_at", "ALTER TABLE game_redeem_codes ADD COLUMN expires_at INTEGER"],
+]) {
+  if (!hasColumn("game_redeem_codes", col)) db.exec(ddl);
+}
+
 module.exports = {};

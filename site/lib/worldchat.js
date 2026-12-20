@@ -182,10 +182,10 @@ const top = ranked.slice(0, 5).map((r) => `${r.code}×${r.count}${r.explicit ? "
 log(`[worldChat] 候选 ${ranked.length} 个，最高频：${top}`);
 }
 if (fresh.length) {
-RC.upsertCodes(fresh.map((code) => ({ code, created_at: new Date().toISOString()})));
+RC.upsertCodes(fresh.map((code) => ({ code, created_at: new Date().toISOString(), kind: "hourly", source: "worldchat" })));
 log(`[worldChat] 世界频道抓到 ${fresh.length} 个新疑似兑换码：${fresh.join(" / ")}`);
 }
-return { rooms, messages, added: fresh, ranked: ranked.slice(0, 10), maxIdx: maxIdxSeen};
+return { rooms, messages, added: fresh, accepted: accepted.map((r) => r.code), ranked: ranked.slice(0, 10), maxIdx: maxIdxSeen};
 }
 
 /* ---------------- 立即兑换 ---------------- */
@@ -204,6 +204,7 @@ const RC = require("./redeemcodes");
 let ok = 0, fail = 0;
 for (const code of codes) {
 if (redeeming.has(code)) continue;
+if (typeof RC.shouldTry === "function" && !RC.shouldTry(accId, code)) continue; // 过期/已兑/永久失败不试
 redeeming.add(code);
 try {
 await session.send("redeem.useCode", { code }, 15000);
@@ -264,10 +265,12 @@ const RC = require("./redeemcodes");
 const before = new Set(RC.S.allCodes.all().map((c) => c.code));
 const fresh = ready.filter((c) =>!before.has(c)).slice(0, 5);
 if (fresh.length) {
-RC.upsertCodes(fresh.map((code) => ({ code, created_at: new Date().toISOString()})));
+RC.upsertCodes(fresh.map((code) => ({ code, created_at: new Date().toISOString(), kind: "hourly", source: "worldchat" })));
 log(`[worldChat] 推送消息抓到 ${fresh.length} 个新疑似兑换码：${fresh.join(" / ")}`);
-if (onFresh) Promise.resolve(onFresh(fresh)).catch(() => {});
 }
+// 码表全局共享：码可能已被另一个账号先入库，本账号还没试过也要立即兑
+// （redeemCodesNow 内 shouldTry 按账号状态/过期过滤，已兑的不会重复试）
+if (onFresh) Promise.resolve(onFresh(ready.slice(0, 5))).catch(() => {});
 } catch { /* 推送解析失败不影响托管 */ }
 };
 session.on("push", handle);
@@ -293,7 +296,7 @@ busy = true;
 try {
 const scan = await scanWorldChat(session, log, { force: true });
 if (scan) log(`[worldChat] 后台扫描 ${scan.rooms} 个房，消息 ${scan.messages} 条，新码 ${scan.added.length} 个，maxIdx=${scan.maxIdx}，推送累计 ${state.pushTexts} 条`);
-if (scan?.added?.length) await redeemCodesNow(session, accountId, scan.added, log);
+if (scan?.accepted?.length) await redeemCodesNow(session, accountId, scan.accepted, log);
 } catch (e) {
 log(`[worldChat] 后台扫描失败：${String(e?.message || e).slice(0, 80)}`);
 } finally { busy = false; }
