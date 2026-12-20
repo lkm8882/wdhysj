@@ -37,6 +37,7 @@ const S = {
   txnOfToken: db.prepare("SELECT * FROM billing_transactions WHERE token_id = ? ORDER BY id DESC LIMIT ?"),
   txnOfUser: db.prepare("SELECT * FROM billing_transactions WHERE user_id = ? ORDER BY id DESC LIMIT ?"),
   allTxn: db.prepare("SELECT * FROM billing_transactions ORDER BY id DESC LIMIT ?"),
+  countTxn: db.prepare("SELECT COUNT(*) AS c FROM billing_transactions"),
   txnById: db.prepare("SELECT * FROM billing_transactions WHERE id = ?"),
 
   insertRedeem: db.prepare(

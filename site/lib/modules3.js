@@ -746,29 +746,148 @@ registerModule("actStarryGarden", "星耀花园", async ({ session, log, signal,
   }
 });
 
-// 为紫打call（花战）：actFlowerBattle.enter → chooseFlowerArt → like → recvBoxesPrize
-registerModule("actFlowerBattle", "花战打call", async ({ session, log, signal, opts }) => {
-  const act = gs.findAct(session, "打call", "花战", "为紫");
-  if (!act) { log("[花战] 未开放"); return; }
-  const bid = act.batchId;
-  await step(session, log, "actFlowerBattle.enter", { batchId: bid, isRefresh: false, isCrossDay: false }, "[花战] 进入");
-  await collectActRewards(session, log, opts, act);
-  // 点赞前必须先选花艺品，否则 flowerArt_2；选自己已制作的第一件
-  const madeIds = (gs.block(session, 106)?.["0"]?.["2"] || [])
-    .map((x) => Number(typeof x === "object" && x ? x["0"] : x)).filter(Boolean);
-  if (madeIds.length) {
-    await step(session, log, "actFlowerBattle.chooseFlowerArt", { batchId: bid, flowerArtId: madeIds[0] }, "[花战] 选择花艺");
-    await sleep(stepDelay(opts));
-  } else { log("[花战] 无已制作花艺，跳过点赞"); return; }
-  for (let i = 0; i < 5; i++) {
-    if (signal?.aborted) return;
-    const v = await step(session, log, "actFlowerBattle.like", { batchId: bid, count: 1 }, `[花战] 点赞 ${i + 1}`);
-    if (!v || !Object.keys(v).length) break;
-    await sleep(stepDelay(opts));
+// 打call / 花战：两个不同活动，旧代码混为一谈导致 $dataErr（2026-12-20 实跑核对）：
+//   * 为紫打call = actYzCall（tmpType=5801）：enter{batchId} → dailyRecv{batchId}
+//     （ext(14).yzCallData(119).drTime(3) 非今日才领）→ draw{batchId,count}
+//     （消耗活动道具打call，客户端档位 5/10、默认 supportCost）→ 节点奖
+//     recv{batchId,idx=boxId}（全服总分 actTotalStatList(103) 达 IActTmp.boxes 目标且未领）。
+//   * 花战 = actFlowerBattle（tmpType=4101）：enter{batchId,isRefresh,isCrossDay} →
+//     chooseFlowerArt{batchId,flowerArtId}，候选是模板 ext(12).flowerArtIds(102)
+//     （不是自己已制作列表，旧代码误选已制作第一件 → $dataErr → 点赞 flowerArt_2）；
+//     已选在 ext(14).flowerBattle(104).flowerArtId(0)；choose/like 仅 phase=2
+//     （bms<=now<ems，客户端非 2 直接 MSG 256 不发请求），phase=3 只领宝箱；
+//     宝箱 recvBoxesPrize{batchId,taskId=boxId}，只领 score(11)>=target 且未领(13) 的。
+// 两活动可同时存在，分别处理；都不在则明确跳过。
+function actCallStates(session, now = Date.now()) {
+  const blk = gs.block(session, 23) || {};
+  const map = blk["0"] || {};
+  const tmpMap = blk["1"] || {};
+  const totalList = Array.isArray(blk["103"]) ? blk["103"] : [];
+  let yz = null, fb = null;
+  for (const [bid, info] of Object.entries(map)) {
+    if (!info || typeof info !== "object") continue;
+    const tmpType = Number(info["2"] || 0);
+    const tmp = tmpMap[String(info["1"])] || {};
+    const candidates = (tmp["12"]?.["102"] || []).map(Number).filter(Boolean);
+    const isYz = tmpType === 5801;
+    const isFb = tmpType === 4101 || (candidates.length > 0 && !isYz);
+    if (!isYz && !isFb) continue;
+    const bms = Number(info["5"] || 0), ems = Number(info["7"] || 0);
+    const before = Number(info["8"] || 0), after = Number(info["9"] || 0);
+    let phase = 0;
+    if (bms && ems) {
+      if (now < bms - before * 86400000) phase = 0;
+      else if (now < bms) phase = 1;
+      else if (now < ems) phase = 2;
+      else if (now < ems + after * 86400000) phase = 3;
+      else phase = 4;
+    }
+    const boxes = (Array.isArray(tmp["9"]) ? tmp["9"] : [])
+      .map((row) => ({ boxId: Number(row?.[0] || 0), target: Number(row?.[1] || 0) }))
+      .filter((b) => b.boxId > 0);
+    const st = {
+      batchId: Number(bid), name: String(tmp["1"] || (isYz ? "为紫打call" : "花战")), tmpType,
+      phase, bms, ems, candidates,
+      chosen: Number(info["14"]?.["104"]?.["0"] || 0),
+      drTime: info["14"]?.["119"]?.["3"] || 0,
+      likeCountMap: blk["101"]?.["3"] || {},
+      score: Number(info["11"] || 0), boxes,
+      totalCount: Number(totalList.find((r) => Number(r?.["0"]) === Number(bid))?.["1"] || 0),
+      claimedBoxes: new Set((Array.isArray(info["13"]) ? info["13"] : []).map(Number)),
+      boxCount: boxes.length,
+    };
+    if (isYz && !yz) yz = st;
+    if (isFb && !fb) fb = st;
   }
-  for (let taskId = 1; taskId <= 6; taskId++) {
-    const v = await step(session, log, "actFlowerBattle.recvBoxesPrize", { batchId: bid, taskId }, `[花战] 宝箱 ${taskId}`);
-    if (!v || !Object.keys(v).length) break;
+  return { yz, fb };
+}
+
+registerModule("actFlowerBattle", "花战打call", async ({ session, log, signal, opts }) => {
+  let { yz, fb } = actCallStates(session);
+  if (!yz && !fb) { log("[打call] 未开放（actYzCall 5801 / actFlowerBattle 4101 均无）"); return; }
+
+  // ---- 为紫打call actYzCall(5801) ----
+  if (yz) {
+    if (yz.phase !== 2 && yz.phase !== 3) {
+      log(`[打call] 当前阶段 phase=${yz.phase}，明确跳过`);
+    } else {
+      const bid = yz.batchId;
+      await step(session, log, "actYzCall.enter", { batchId: bid }, "[打call] 进入");
+      await collectActRewards(session, log, opts, yz);
+      yz = actCallStates(session).yz || yz;
+      const dr = yz.drTime ? new Date(yz.drTime) : null;
+      if (!dr || dr.toDateString() !== new Date().toDateString()) {
+        await step(session, log, "actYzCall.dailyRecv", { batchId: bid }, "[打call] 每日领取");
+        await sleep(stepDelay(opts));
+      }
+      if (yz.phase === 2) {
+        // 消耗活动道具打call：count=1 逐次，道具不足/达上限即停（不买道具）
+        let draws = 0;
+        for (let i = 0; i < 20; i++) {
+          if (signal?.aborted) return;
+          const v = await step(session, log, "actYzCall.draw", { batchId: bid, count: 1 }, `[打call] 打call ${i + 1}`);
+          if (!v || !Object.keys(v).length) break;
+          draws++;
+          await sleep(Math.min(stepDelay(opts), 800));
+        }
+        if (draws) log(`[打call] 本轮打call ${draws} 次`);
+        yz = actCallStates(session).yz || yz;
+      }
+      const claimable = yz.boxes.filter((b) => yz.totalCount >= b.target && !yz.claimedBoxes.has(b.boxId));
+      if (!claimable.length) log(`[打call] 节点奖无可领（全服总分=${yz.totalCount}，节点 ${yz.boxes.length} 个）`);
+      for (const b of claimable) {
+        if (signal?.aborted) return;
+        await step(session, log, "actYzCall.recv", { batchId: bid, idx: b.boxId }, `[打call] 节点奖 ${b.boxId}（目标 ${b.target}）`);
+        await sleep(stepDelay(opts));
+      }
+    }
+  }
+
+  // ---- 花战 actFlowerBattle(4101) ----
+  if (!fb) return;
+  if (fb.phase !== 2 && fb.phase !== 3) {
+    log(`[花战] 当前阶段 phase=${fb.phase}（选品/点赞需 phase=2），明确跳过`);
+    return;
+  }
+  const bid = fb.batchId;
+  await step(session, log, "actFlowerBattle.enter", { batchId: bid, isRefresh: false, isCrossDay: false }, "[花战] 进入");
+  await collectActRewards(session, log, opts, fb);
+  fb = actCallStates(session).fb || fb;
+
+  if (fb.phase === 2) {
+    if (fb.chosen && fb.candidates.includes(fb.chosen)) {
+      log(`[花战] 已选花艺 ${fb.chosen}，不重复选品`);
+    } else if (fb.candidates.length) {
+      const pick = fb.candidates.slice().sort(
+        (a, b) => Number(fb.likeCountMap[b] || 0) - Number(fb.likeCountMap[a] || 0))[0];
+      const v = await step(session, log, "actFlowerBattle.chooseFlowerArt",
+        { batchId: bid, flowerArtId: pick }, `[花战] 选择候选花艺 ${pick}`);
+      if (!v) { log("[花战] 选品被拒，本轮跳过点赞（下轮按最新状态重试）"); return; }
+      await sleep(stepDelay(opts));
+    } else {
+      log(`[花战] 候选花艺列表为空（tmpType=${fb.tmpType}，ext.flowerArtIds 未下发），跳过选品/点赞`);
+      return;
+    }
+    for (let i = 0; i < 5; i++) {
+      if (signal?.aborted) return;
+      const v = await step(session, log, "actFlowerBattle.like", { batchId: bid, count: 1 }, `[花战] 点赞 ${i + 1}`);
+      if (!v || !Object.keys(v).length) break;
+      await sleep(stepDelay(opts));
+    }
+    fb = actCallStates(session).fb || fb;
+  } else {
+    log("[花战] phase=3 结算期，跳过选品/点赞，只领宝箱");
+  }
+
+  const claimable = fb.boxes.filter((b) => fb.score >= b.target && !fb.claimedBoxes.has(b.boxId));
+  if (!claimable.length) {
+    log(`[花战] 宝箱无可领（score=${fb.score}，宝箱 ${fb.boxes.length} 个）`);
+    return;
+  }
+  for (const b of claimable) {
+    if (signal?.aborted) return;
+    await step(session, log, "actFlowerBattle.recvBoxesPrize",
+      { batchId: bid, taskId: b.boxId }, `[花战] 宝箱 ${b.boxId}（目标 ${b.target}）`);
     await sleep(stepDelay(opts));
   }
 });
@@ -817,7 +936,14 @@ function cultivateMap(session) {
   return gs.totMap(gs.block(session, 101));
 }
 
-registerModule("cultivate", "鲜花培育", async ({ session, log, signal, opts, cfg }) => {
+// 培育/升级 code=301 = 物品（材料）不足通用码（客户端 judgeConsumeIfNoEnoughThrow
+// 同样回 301 并带 iid；cultivate/upgrade 参数与客户端一致，仅 {flowerId}，不是参数 bug）。
+// 每轮仍照常重试（材料补齐自动继续），但日志当日只汇总提示一次，避免每轮刷 8 行。
+const cultivate301Logged = new Map(); // `${accountId}:${action}:${flowerId}` -> dayString
+const isMaterialShort = (e) => /code[=:]\s*"?301\b/.test(String(e?.message || ""))
+  || Number(e?.code) === 301;
+
+registerModule("cultivate", "鲜花培育", async ({ session, log, signal, opts, cfg, account }) => {
   const conf = cfg?.cultivate || {};
   const enter = await step(session, log, "cultivate.enterCultivate", { point: [24, 0] }, "[培育] 苗圃");
   let map = cultivateMap(session);
@@ -851,9 +977,11 @@ registerModule("cultivate", "鲜花培育", async ({ session, log, signal, opts,
   //   恰恰相反，尚未培育的花正需要 cultivate 把它种下去；已收获的空槽也要重新种。
   const skip = new Set();
   const skipCultivate = new Set();
+  const materialShort = []; // {action, flowerId}，本轮 301 汇总
+  const noteMaterialShort = (action, r) => materialShort.push({ action, flowerId: r.flowerId });
   const skipIfBusiness = (e) => {
     const msg = String(e.message || "");
-    if (/已收获|尚未培育|已培育|未开放|未收获鲜花|无法升级/.test(msg) || /"code":301/.test(msg)) return true;
+    if (/已收获|尚未培育|已培育|未开放|未收获鲜花|无法升级/.test(msg) || isMaterialShort(e)) return true;
     return false;
   };
   const isCultivateBlocked = (e) => /已培育|未开放|未解锁/.test(String(e.message || ""));
@@ -870,7 +998,8 @@ registerModule("cultivate", "鲜花培育", async ({ session, log, signal, opts,
       } catch (e) {
         rethrowControlError(e);
         if (skipIfBusiness(e)) skip.add(r.flowerId);
-        log(`[培育] 收获 ${flowers.name(r.flowerId)} 跳过：${String(e.message).slice(0, 40)}`);
+        if (isMaterialShort(e)) noteMaterialShort("收获", r);
+        else log(`[培育] 收获 ${flowers.name(r.flowerId)} 跳过：${String(e.message).slice(0, 40)}`);
       }
       await sleep(stepDelay(opts));
     }
@@ -901,8 +1030,8 @@ registerModule("cultivate", "鲜花培育", async ({ session, log, signal, opts,
       } catch (e) {
         rethrowControlError(e);
         if (skipIfBusiness(e)) { skip.add(r.flowerId); if (isCultivateBlocked(e)) skipCultivate.add(r.flowerId); }
-        const hint = /"code":301/.test(String(e.message || "")) ? "（培育材料不足，补齐材料后自动继续）" : "";
-        log(`[培育] 培育 ${flowers.name(r.flowerId)} 跳过：${String(e.message).slice(0, 40)}${hint}`);
+        if (isMaterialShort(e)) noteMaterialShort("培育", r);
+        else log(`[培育] 培育 ${flowers.name(r.flowerId)} 跳过：${String(e.message).slice(0, 40)}`);
       }
       await sleep(stepDelay(opts));
     }
@@ -920,9 +1049,26 @@ registerModule("cultivate", "鲜花培育", async ({ session, log, signal, opts,
       } catch (e) {
         rethrowControlError(e);
         if (skipIfBusiness(e)) skip.add(r.flowerId);
-        log(`[培育] 升级 ${flowers.name(r.flowerId)} Lv${r.lvl} 跳过：${String(e.message).slice(0, 40)}`);
+        if (isMaterialShort(e)) noteMaterialShort("升级", r);
+        else log(`[培育] 升级 ${flowers.name(r.flowerId)} Lv${r.lvl} 跳过：${String(e.message).slice(0, 40)}`);
       }
       await sleep(stepDelay(opts));
+    }
+  }
+
+  // 301 材料不足汇总：当日每种花每类动作只提示一次；不登记跳过，下轮仍重试，
+  // 材料补齐后自动继续培育/升级。
+  if (materialShort.length) {
+    const today = new Date().toDateString();
+    const fresh = materialShort.filter(({ action, flowerId }) => {
+      const key = `${account?.id ?? ""}:${action}:${flowerId}`;
+      if (cultivate301Logged.get(key) === today) return false;
+      cultivate301Logged.set(key, today);
+      return true;
+    });
+    if (fresh.length) {
+      const desc = fresh.map(({ action, flowerId }) => `${action}${flowers.name(flowerId)}`).join("、");
+      log(`[培育] 材料不足（code=301）：${desc}（今日只提示一次，材料补齐后自动继续）`);
     }
   }
 
@@ -1469,12 +1615,31 @@ registerModule("zooFull", "喵屋", async ({ session, log, signal, opts, cfg }) 
   if (idxList.length) await zooStep("zoo.recvSouvenirRwd", { idxList }, "[喵屋] 纪念品奖");
 });
 
-/* ---------------------------------------------------------------- 喵屋消消乐 */
+/* ---------------------------------------------------------------- 喵屋消消乐（未实现真实消除，默认跳过） */
 
-// 抓包实测客户端流程（type=3，一局发了 101 次 play）：
-//   zooGameElim.enter{type} → zooGameElim.play{type,GameData:{gameElim:{actType:3}}} ×N → zooGameElim.result{type}
-// play 是局内单步操作，回空包表示这局结束或没步数了，直接停。
+/*
+ * 协议层评估（2026-12-20，对照 apk-analysis/elimination-state-machine.md）：
+ *   棋盘 7x6 由客户端本地生成/补盘（Math.random，无共享 seed），每层消除后
+ *   play{type,GameData:{gameElim:{actType:1/2,cell:完整补盘,moveBlocks,elimBlocks}}}
+ *   上报，整步稳定后 actType:3 只是刷新任务/分数/步数，actType:4 是无步重盘，
+ *   result{type} 结算。也就是说 actType:3 本身不是一步消除——旧实现只发
+ *   enter + actType:3 + result，实跑 play 恒为 0 次，等于每轮空进空结算。
+ *   真实无头 solver 理论可行（规则已离线核验），但服务端对 cell/随机补盘的
+ *   校验未知，未做受控真实回合验证前不伪造棋盘结果、不冒充已通关。
+ * 因此默认跳过：不发 enter/play/result，只在当日首次提示一次。
+ * 显式配置 zoo.elim_enabled=true 才走下面的旧 enter+结算路径（仍非真实消除，
+ * 仅供人工调试协议，开启前请知悉 play 不会推进棋盘）。
+ */
+let zooElimSkipLoggedDay = "";
 registerModule("zooGameElim", "喵屋消消乐", async ({ session, log, signal, opts, cfg }) => {
+  if (cfg?.zoo?.elim_enabled !== true) {
+    const today = new Date().toDateString();
+    if (zooElimSkipLoggedDay !== today) {
+      zooElimSkipLoggedDay = today;
+      log("[喵屋消消乐] 真实消除未实现（需完整棋盘 solver + 服务端校验验证），默认跳过，今日不再提示");
+    }
+    return;
+  }
   const type = Number(cfg?.zoo?.elim_type ?? 3);
   const maxPlay = Math.max(1, Number(cfg?.zoo?.elim_max_play ?? 80));
   const enter = await step(session, log, "zooGameElim.enter", { type }, `[喵屋消消乐] 进入 type=${type}`);

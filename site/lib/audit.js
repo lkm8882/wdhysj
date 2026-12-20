@@ -7,6 +7,7 @@ const S = {
     "INSERT INTO audit_logs(user_id, action, target_type, target_id, detail, ip, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)"
   ),
   list: db.prepare("SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?"),
+  listPage: db.prepare("SELECT * FROM audit_logs ORDER BY id DESC LIMIT ? OFFSET ?"),
   byUser: db.prepare("SELECT * FROM audit_logs WHERE user_id = ? ORDER BY id DESC LIMIT ?"),
   count: db.prepare("SELECT COUNT(*) AS c FROM audit_logs"),
 };

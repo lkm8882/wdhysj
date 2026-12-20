@@ -8,7 +8,7 @@ const http = require("node:http");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const { q, now, getSetting, setSetting } = require("./lib/db");
+const { q, now, getSetting, setSetting, listRunsOfUser, RUN_LOG_MAX_CHARS } = require("./lib/db");
 const auth = require("./lib/auth");
 const engine = require("./lib/engine");
 const sched = require("./lib/scheduler");
@@ -20,6 +20,7 @@ const PORT = Number(process.env.PORT ?? 8088);
 // 只想本机访问时设 HOST=127.0.0.1。
 const HOST = process.env.HOST ?? "0.0.0.0";
 const ROOT = __dirname;
+let flowersCache = null; // /api/flowers 按 mtime 缓存
 
 /* --------------------------------------------------------------- 工具 */
 
@@ -174,7 +175,7 @@ const server = http.createServer(async (req, res) => {
 
     if (p === "/api/me" && req.method === "GET") {
       const u = requireUser(req);
-      const running = q.runningRunsOfUser.all(u.id).length;
+      const running = q.runningCountOfUser.get(u.id).c;
       const billing = require("./lib/billing");
       const bal = billing.userBalance(u.id);
       return send(res, 200, {
@@ -193,14 +194,22 @@ const server = http.createServer(async (req, res) => {
 
     if (p === "/api/flowers" && req.method === "GET") {
       try {
-        const raw = JSON.parse(fs.readFileSync(path.join(__dirname, "data", "flowers.json"), "utf8"));
-        const list = (raw.flowers || []).map((f) => ({
-          id: Number(f.flower_id),
-          name: f.name,
-          quality: Number(f.quality) || 0,
-          category: f.category || "",
-        }));
-        return send(res, 200, { flowers: list });
+        // 花名册文件基本不变：按 mtime 缓存，免得每次请求都读盘+解析
+        const file = path.join(__dirname, "data", "flowers.json");
+        const mtime = fs.statSync(file).mtimeMs;
+        if (!flowersCache || flowersCache.mtime !== mtime) {
+          const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+          flowersCache = {
+            mtime,
+            list: (raw.flowers || []).map((f) => ({
+              id: Number(f.flower_id),
+              name: f.name,
+              quality: Number(f.quality) || 0,
+              category: f.category || "",
+            })),
+          };
+        }
+        return send(res, 200, { flowers: flowersCache.list });
       } catch (e) {
         return send(res, 200, { flowers: [] });
       }
@@ -822,8 +831,11 @@ const server = http.createServer(async (req, res) => {
 
     if (p === "/api/runs" && req.method === "GET") {
       const u = requireUser(req);
-      const limit = Math.min(100, Number(url.searchParams.get("limit") ?? 20));
-      const rows = q.runsOfUser.all(u.id, limit).map((r) => ({
+      // limit 必须钳到 [1,100]：SQLite 里 LIMIT -1 是「不限量」，旧写法传负数会把全部历史日志拉出来
+      const limit = Math.max(1, Math.min(100, Number(url.searchParams.get("limit")) || 20));
+      const beforeId = Number(url.searchParams.get("before")) || null;
+      const accountId = Number(url.searchParams.get("accountId")) || null;
+      const rows = listRunsOfUser(u.id, { limit, beforeId, accountId }).map((r) => ({
         id: r.id,
         accountId: r.account_id,
         status: r.status,
@@ -832,24 +844,42 @@ const server = http.createServer(async (req, res) => {
         minutes: r.minutes_used,
         error: r.error,
         createdAt: r.created_at,
-        tail: (r.log || "").split("\n").slice(-3).join("\n"),
+        // 尾巴来自 run_log_tails 小表，不读 log 本体（历史日志单条可达 2000 万字）
+        tail: (r.log_tail || "").split("\n").slice(-3).join("\n"),
       }));
-      return send(res, 200, { runs: rows });
+      return send(res, 200, {
+        runs: rows,
+        nextBefore: rows.length === limit ? rows[rows.length - 1].id : null,
+      });
     }
 
     if ((m = p.match(/^\/api\/runs\/(\d+)$/)) && req.method === "GET") {
       const u = requireUser(req);
       const r = q.runById.get(Number(m[1]));
-      if (!r || r.user_id !== u.id) throw new HttpError(404, "任务不存在");
+      if (!r || (r.user_id !== u.id && u.role !== "admin")) throw new HttpError(404, "任务不存在");
+      // 日志只回尾巴（默认 512K 字，可用 ?tail= 调，封顶 1M）：历史 run 日志可达 2000 万字，
+      // 整条返回既慢又把前端渲染拖死。多取 1 字判断是否截断，截断时从行首对齐。
+      const tailChars = Math.max(1000, Math.min(1024 * 1024, Number(url.searchParams.get("tail")) || RUN_LOG_MAX_CHARS));
+      let log = q.runLogTail.get(-(tailChars + 1), r.id)?.log || "";
+      const truncated = log.length > tailChars;
+      if (truncated) {
+        log = log.slice(log.length - tailChars);
+        const nl = log.indexOf("\n");
+        if (nl >= 0 && nl < 500) log = log.slice(nl + 1);
+        log = `…（日志过长，仅显示最后 ${tailChars} 字）\n` + log;
+      }
       return send(res, 200, {
         run: {
           id: r.id,
+          accountId: r.account_id,
           status: r.status,
           startedAt: r.started_at,
           finishedAt: r.finished_at,
           minutes: r.minutes_used,
           error: r.error,
-          log: r.log,
+          createdAt: r.created_at,
+          log,
+          truncated,
         },
       });
     }
@@ -954,8 +984,7 @@ const server = http.createServer(async (req, res) => {
     if (p === "/api/admin/accounts/stop-all" && req.method === "POST") {
       requireAdmin(req);
       const stopped = [];
-      for (const run of q.recentRuns.all(500)) {
-        if (run.status !== "running" && run.status !== "queued") continue;
+      for (const run of q.activeRuns.all()) {
         try {
           sched.requestStop(run.user_id, run.id, true);
           stopped.push(run.id);
@@ -967,7 +996,9 @@ const server = http.createServer(async (req, res) => {
     if (p === "/api/admin/runs" && req.method === "GET") {
       requireAdmin(req);
       return send(res, 200, {
-        runs: q.recentRuns.all(100).map((r) => ({
+        runs: q.recentRuns
+          .all(Math.max(1, Math.min(200, Number(url.searchParams.get("limit")) || 100)))
+          .map((r) => ({
           id: r.id,
           userId: r.user_id,
           accountId: r.account_id,

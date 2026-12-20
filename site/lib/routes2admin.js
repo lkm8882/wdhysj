@@ -113,7 +113,7 @@ module.exports = {
       return send(res, 200, {
         tokens: s.tokens, activeTokens: s.active_tokens,
         totalMinutes: s.total_minutes, totalRecharged: s.total_recharged,
-        txnCount: billing.S.allTxn.all(10000).length,
+        txnCount: billing.S.countTxn.get().c,
       }), true;
     }
 
@@ -206,8 +206,8 @@ module.exports = {
     /* ================================ admin 审计日志 */
     if (p === "/api/admin/audit-logs" && req.method === "GET") {
       const page = Math.max(1, num(url.searchParams.get("page"), 1));
-      const per = Math.min(200, num(url.searchParams.get("per_page"), 50));
-      const rows = audit.S.list.all(per * page).slice((page - 1) * per).map(audit.row);
+      const per = Math.max(1, Math.min(200, num(url.searchParams.get("per_page"), 50)));
+      const rows = audit.S.listPage.all(per, (page - 1) * per).map(audit.row);
       return send(res, 200, { logs: rows, total: audit.S.count.get().c, page, perPage: per }), true;
     }
 

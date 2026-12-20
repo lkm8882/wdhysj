@@ -51,22 +51,23 @@ function bounds() {
   };
 }
 
-/** 一条 SQL 同时算出 14 指标 × 4 维度，避免查四遍 */
-function aggregate(accountId, b) {
+/** 一条 SQL 同时算出 14 指标 × 4 维度，避免查四遍。SQL 恒定，预编译一次复用
+ * （总览每次打开都走这里，旧写法每次现拼 SQL + prepare）。 */
+const aggregateStmt = (() => {
   const cols = ITEMS.map(([k]) => [
     `COALESCE(SUM(CASE WHEN stat_date = ? THEN ${k} ELSE 0 END), 0) AS ${k}_day`,
     `COALESCE(SUM(CASE WHEN stat_date >= ? THEN ${k} ELSE 0 END), 0) AS ${k}_week`,
     `COALESCE(SUM(CASE WHEN stat_date >= ? THEN ${k} ELSE 0 END), 0) AS ${k}_month`,
     `COALESCE(SUM(${k}), 0) AS ${k}_total`,
   ].join(",\n  ")).join(",\n  ");
-  const sql = `SELECT
-  ${cols}
-FROM account_stats
-WHERE account_id = ?`;
+  return db.prepare(`SELECT\n  ${cols}\nFROM account_stats\nWHERE account_id = ?`);
+})();
+
+function aggregate(accountId, b) {
   const params = [];
   for (let i = 0; i < ITEMS.length; i++) params.push(b.day, b.weekStart, b.monthStart);
   params.push(accountId);
-  return db.prepare(sql).get(...params) || {};
+  return aggregateStmt.get(...params) || {};
 }
 
 /**
@@ -102,11 +103,13 @@ function getBusinessStatistics(account) {
   };
 }
 
+const dailyStmt = db.prepare(
+  "SELECT * FROM account_stats WHERE account_id = ? ORDER BY stat_date DESC LIMIT ?"
+);
+
 /** 原始按天明细（前端画折线图用） */
 function getDailySeries(accountId, limit = 30) {
-  const rows = db.prepare(
-    "SELECT * FROM account_stats WHERE account_id = ? ORDER BY stat_date DESC LIMIT ?"
-  ).all(accountId, Math.max(1, Math.min(365, Number(limit) || 30)));
+  const rows = dailyStmt.all(accountId, Math.max(1, Math.min(365, Number(limit) || 30)));
   return rows.reverse().map((r) => {
     const o = { stat_date: r.stat_date };
     for (const [k] of ITEMS) o[k] = Number(r[k] || 0);

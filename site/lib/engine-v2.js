@@ -20,6 +20,11 @@ const MAX_ROUND_MS = 20 * 60 * 1000;
 const RATE_LIMIT_MAX_WAIT = 65 * 60 * 1000;
 const DEFAULT_MODULE_TIMEOUT_MS = 5 * 60 * 1000;
 const MAX_MODULE_TIMEOUT_MS = 30 * 60 * 1000;
+// 异常模块退避：同一模块连续抛普通异常达到阈值后停一段时间再试，
+// 避免坏模块每轮都发一串注定失败的 op（刷日志 + 往 97777 软限流上撞）。
+// 不是当日停用：停 60 分钟后自动恢复试一次，成功即清零计数。
+const MODULE_FAIL_LIMIT = 3;
+const MODULE_FAIL_COOLDOWN_MS = 60 * 60 * 1000;
 
 let gatewayFactory = null;
 
@@ -360,6 +365,7 @@ async function runEngine({
   const perModuleTimeoutMs = moduleTimeoutMs(opts);
   const instrumentedSessions = new WeakSet();
   let activeModuleDailyLimit = null;
+  const moduleFailures = new Map(); // moduleId -> { count, until }
 
   const exposeSession = (value) => {
     if (typeof value?.send === "function" && !instrumentedSessions.has(value)) {
@@ -442,6 +448,12 @@ async function runEngine({
           continue;
         }
 
+        const failure = moduleFailures.get(id);
+        if (failure && failure.until > Date.now()) {
+          log(`[engine-v2] ${module.name} 连续异常 ${failure.count} 次，退避中（${Math.ceil((failure.until - Date.now()) / 60000)} 分钟后重试），跳过`);
+          continue;
+        }
+
         log(`[engine-v2] 执行模块 ${module.name}`);
         activeModuleDailyLimit = { moduleId: id, error: null };
         try {
@@ -452,6 +464,7 @@ async function runEngine({
             signal,
             () => invalidateForReconnect(session)
           );
+          moduleFailures.delete(id);
           if (activeModuleDailyLimit.error) {
             const limitError = activeModuleDailyLimit.error;
             const dailyCode = Number(limitError?.detail?.code ?? limitError?.detail?.m?.code ?? limitError?.detail?.error?.code);
@@ -510,7 +523,12 @@ async function runEngine({
             break;
           }
 
-          log(`[engine-v2] 模块 ${id} 异常：${String(error?.message || error).slice(0, 160)}`);
+          const prev = moduleFailures.get(id) || { count: 0, until: 0 };
+          const count = prev.count + 1;
+          const until = count >= MODULE_FAIL_LIMIT ? Date.now() + MODULE_FAIL_COOLDOWN_MS : 0;
+          moduleFailures.set(id, { count, until });
+          log(`[engine-v2] 模块 ${id} 异常（连续 ${count} 次）：${String(error?.message || error).slice(0, 160)}`);
+          if (until) log(`[engine-v2] 模块 ${id} 连续异常 ${count} 次，停用 60 分钟后自动重试`);
           if (/操作频繁|请求频繁|稍后重试|too often|9777\d/i.test(String(error?.message || error))) {
             rateLimitedThisRound = true;
             log("[engine-v2] 检测到限流，暂停 90 秒");

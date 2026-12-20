@@ -15,11 +15,14 @@ const view = (r) => ({
   reason: r.reason, runId: r.run_id, createdAt: r.created_at,
 });
 
-/* 按天聚合某账号分钟消耗（runs.minutes_used） */
+/* 按天聚合某账号分钟消耗（runs.minutes_used）。
+ * 只取需要的列并预编译：旧写法 SELECT * LIMIT 500 会把 500 条 run 的日志本体
+ * （历史单条可达 2000 万字）全读进内存，同步 API 直接卡死事件循环数秒。 */
+const usageStmt = require("./db").db.prepare(
+  "SELECT started_at, created_at, minutes_used FROM runs WHERE account_id = ? AND minutes_used > 0 ORDER BY id DESC LIMIT 500"
+);
 function usageOfAccount(accountId, days = 30) {
-  const runs = require("./db").db
-    .prepare("SELECT * FROM runs WHERE account_id = ? AND minutes_used > 0 ORDER BY id DESC LIMIT 500")
-    .all(accountId);
+  const runs = usageStmt.all(accountId);
   const byDay = new Map();
   for (const r of runs) {
     const day = new Date(r.started_at || r.created_at).toISOString().slice(0, 10);
@@ -31,14 +34,16 @@ function usageOfAccount(accountId, days = 30) {
     .map(([date, minutes]) => ({ date, minutes }));
 }
 
+const bitmapStmt = require("./db").db.prepare(
+  "SELECT started_at, finished_at FROM runs WHERE account_id = ? AND started_at IS NOT NULL ORDER BY id DESC LIMIT 200"
+);
+
 /* 某账号某日的 1440 格分钟位图（从 run 区间铺开） */
 function minuteBitmap(accountId, dateStr) {
   const dayStart = new Date(`${dateStr}T00:00:00`).getTime();
   const dayEnd = dayStart + 86400 * 1000;
   const buckets = new Array(1440).fill(0);
-  const runs = require("./db").db
-    .prepare("SELECT * FROM runs WHERE account_id = ? AND started_at IS NOT NULL ORDER BY id DESC LIMIT 200")
-    .all(accountId);
+  const runs = bitmapStmt.all(accountId);
   for (const r of runs) {
     const s = Math.max(r.started_at, dayStart);
     const e = Math.min(r.finished_at || Date.now(), dayEnd);
@@ -92,7 +97,7 @@ module.exports = {
 
     if (p === "/api/billing/transactions" && req.method === "GET") {
       const u = requireUser(req);
-      const limit = Math.min(500, Number(url.searchParams.get("limit")) || 100);
+      const limit = Math.max(1, Math.min(500, Number(url.searchParams.get("limit")) || 100));
       const rows = billing.S.txnOfUser.all(u.id, limit).map(view);
       return send(res, 200, { transactions: rows }), true;
     }
@@ -156,9 +161,11 @@ module.exports = {
     if (p === "/api/billing/usage" && req.method === "GET") {
       const u = requireUser(req);
       const accountId = Number(url.searchParams.get("game_account_id")) || null;
-      const days = Math.min(90, Number(url.searchParams.get("days")) || 30);
+      const days = Math.max(1, Math.min(90, Number(url.searchParams.get("days")) || 30));
       let list;
       if (accountId) {
+        const acc = q.accountById.get(accountId);
+        if (!acc || (acc.user_id !== u.id && u.role !== "admin")) throw new HttpError(404, "账号不存在");
         list = usageOfAccount(accountId, days);
       } else {
         const accs = q.accountsOf.all(u.id);

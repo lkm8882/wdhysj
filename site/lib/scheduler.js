@@ -3,7 +3,7 @@
  * 调度器：队列 → 并发 → 计费 → 收尾。
  * 计费口径与商业挂机站一致：按运行分钟数扣，扣到 0 自动停。
  */
-const { q, now, getSetting } = require("./db");
+const { q, now, getSetting, appendRunLog } = require("./db");
 const engine = require("./engine");
 require("./modules"); // 注册挂机模块（engine 已加载完，无循环依赖）
 const runner = require("./engine-v2");
@@ -15,14 +15,40 @@ const settingInt = (k, d) => Number(getSetting(k, String(d)));
 // 抓包目录：游戏在模拟器里跑时，mitm 落盘的 gs-ws.jsonl 会热更新 token
 const WATCH_DIR = getSetting("watch_dir", "D:/WAI/rea/work/nox");
 
-function logTo(runId, line) {
-  const stamp = new Date().toLocaleTimeString("zh-CN", { hour12: false });
-  const text = `[${stamp}] ${line}\n`;
+/*
+ * 日志批量落盘：旧实现每行一次 UPDATE runs SET log=log||?，日志越长每行重写越大
+ * （长跑 run 几 MB 时每行都要重写整列 + WAL，同步 API 把事件循环和面板一起卡住）。
+ * 现在攒批：满 16KB 或 1.5 秒落一次，单行超 8000 字截断（防模块把整包 JSON 打进日志）。
+ */
+const LOG_FLUSH_MS = 1500;
+const LOG_FLUSH_BYTES = 16 * 1024;
+const logBuffers = new Map(); // runId -> { text, timer }
+
+function flushLog(runId) {
+  const buf = logBuffers.get(runId);
+  if (!buf) return;
+  logBuffers.delete(runId);
+  clearTimeout(buf.timer);
+  if (!buf.text) return;
   try {
-    q.appendLog.run(text, runId);
+    appendRunLog(runId, buf.text);
   } catch {
     /* 日志失败不阻塞 */
   }
+}
+
+function logTo(runId, line) {
+  const stamp = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+  let text = String(line);
+  if (text.length > 8000) text = text.slice(0, 8000) + "…（单行日志过长已截断）";
+  let buf = logBuffers.get(runId);
+  if (!buf) {
+    buf = { text: "", timer: setTimeout(() => flushLog(runId), LOG_FLUSH_MS) };
+    buf.timer.unref?.();
+    logBuffers.set(runId, buf);
+  }
+  buf.text += `[${stamp}] ${text}\n`;
+  if (buf.text.length >= LOG_FLUSH_BYTES) flushLog(runId);
 }
 
 function finish(runId, status, error) {
@@ -31,18 +57,12 @@ function finish(runId, status, error) {
   const ctx = RUNNING.get(runId);
   const minutes = ctx ? Math.max(0, Math.floor((now() - (run.started_at ?? now())) / 60000)) : 0;
   try { ctx?.stats?.flush(runId); } catch { /* 统计落库失败不阻塞 */ }
-  q.updateRun.run(
-    status,
-    run.started_at ?? now(),
-    now(),
-    minutes,
-    error ?? null,
-    run.log ?? "",
-    runId
-  );
+  flushLog(runId);
+  q.updateRunMeta.run(status, run.started_at ?? now(), now(), minutes, error ?? null, runId);
   RUNNING.delete(runId);
   q.setAccountStatus.run("idle", error ?? null, run.account_id);
   logTo(runId, `[sched] 结束：${status}${error ? " · " + error : ""} · 计费 ${minutes} 分钟`);
+  flushLog(runId);
 }
 
 async function startRun(run) {
@@ -53,7 +73,7 @@ async function startRun(run) {
   const { StatsCollector } = require("./stats");
   const stats = new StatsCollector(account.id);
   RUNNING.set(run.id, { acct, lastBillAt: now(), stats, accountId: account.id, session: null });
-  q.updateRun.run("running", now(), null, 0, null, run.log ?? "", run.id);
+  q.updateRunMeta.run("running", now(), null, 0, null, run.id);
   q.setAccountStatus.run("running", null, account.id);
 
   // 模块选择：账号挂机配置（script_modules 开关）优先 → 账号 module_ids → 全局默认
@@ -181,7 +201,7 @@ function dispatch() {
       finish(run.id, "failed", user ? "余额不足" : "用户不可用");
       continue;
     }
-    const running = q.runningRunsOfUser.all(run.user_id).length;
+    const running = q.runningCountOfUser.get(run.user_id).c;
     if (running >= maxPerUser) continue;
     // 同一个游戏账号只能有一个 run：两个 run 抢同一条 gs 会话会互相顶号，
     // 表现为「会话已过期，请重新登录」并让两边都跑不成
@@ -198,7 +218,7 @@ function dispatch() {
 function duplicateGameAccountRun(run) {
   const account = q.accountById.get(run.account_id);
   if (!account) return null;
-  for (const other of q.allAccounts.all()) {
+  for (const other of q.allAccountsLite.all()) {
     if (other.id === account.id) continue;
     if (other.game_user !== account.game_user) continue;
     const active = q.activeRunOfAccount.get(other.id);
@@ -215,7 +235,7 @@ function requestStart(userId, accountId, isAdmin = false) {
   if (existing) throw Object.assign(new Error("该账号已有进行中的任务"), { status: 409 });
 
   // 同一游戏账号重复导入成多个 account 行时，同时跑会互相顶号（会话已过期）
-  for (const other of q.allAccounts.all()) {
+  for (const other of q.allAccountsLite.all()) {
     if (other.id === accountId || other.game_user !== account.game_user) continue;
     const active = q.activeRunOfAccount.get(other.id);
     if (active) {
@@ -263,16 +283,25 @@ function requestStop(userId, runId, isAdmin = false) {
 function autoStart() {
   const gapSec = settingInt("auto_restart_secs", 60);
   const maxPerUser = settingInt("max_running_per_user", 10);
-  for (const a of q.allAccounts.all()) {
+  for (const a of q.allAccountsLite.all()) {
     if (!a.auto_start) continue;
     if (a.status === "running" || a.status === "queued") continue;
     if (q.activeRunOfAccount.get(a.id)) continue;
     const user = q.userById.get(a.user_id);
     if (!user || !user.is_active || !hasBalance(user.id)) continue;
-    if (q.runningRunsOfUser.all(a.user_id).length >= maxPerUser) continue;
-    // 最近一次运行还没过冷静期就跳过
+    if (q.runningCountOfUser.get(a.user_id).c >= maxPerUser) continue;
+    // 冷静期从上次「结束」算起（旧实现从 created_at 算：长跑几小时后失败会立刻重拉，
+    // 若失败原因是登录频控，等于在封禁窗口里马上再登一次给封禁续期）。
+    // 服务重启中断不设冷静期（重启后要马上恢复托管）；频控类失败多等一会儿。
     const last = q.lastRunOfAccount.get(a.id);
-    if (last && now() - (last.created_at ?? 0) < gapSec * 1000) continue;
+    if (last) {
+      const err = String(last.error || "");
+      let cooldownMs = gapSec * 1000;
+      if (/服务重启中断/.test(err)) cooldownMs = 0;
+      else if (/9777\d|频控|操作频繁|RECONNECT_EXHAUSTED/.test(err)) cooldownMs = Math.max(cooldownMs, 600000);
+      else if (last.status === "failed") cooldownMs = Math.max(cooldownMs, 120000);
+      if (now() - (last.finished_at ?? last.created_at ?? 0) < cooldownMs) continue;
+    }
     try {
       const id = Number(q.insertRun.run(a.id, a.user_id, "queued", now()).lastInsertRowid);
       logTo(id, `[sched] 开机自启：账号 ${a.game_user} 自动入队`);
@@ -282,26 +311,31 @@ function autoStart() {
   }
 }
 
+let ticking = false;
 function tick() {
+  if (ticking) return; // 上一轮还没跑完（同步查询被大日志拖慢时）不叠加
+  ticking = true;
   try {
     bill();
     dispatch();
     autoStart();
   } catch (e) {
     console.error("[sched]", e.message);
+  } finally {
+    ticking = false;
   }
 }
 
 function start() {
+  // bill 已包含在 tick 里（5s 一轮，内部按 lastBillAt 满 60s 才扣），不再另设定时器重复查库
   setInterval(tick, 5000);
-  setInterval(bill, 15000);
   // 进程重启后，把上次残留的 running 标记为中断；账号状态同步归位
   for (const run of q.recentRuns.all(200)) {
     if (run.status === "running") {
-      q.updateRun.run("failed", run.started_at, now(), 0, "服务重启中断", run.log ?? "", run.id);
+      q.updateRunMeta.run("failed", run.started_at, now(), 0, "服务重启中断", run.id);
     }
   }
-  for (const a of q.allAccounts.all()) {
+  for (const a of q.allAccountsLite.all()) {
     if (a.status === "running") q.setAccountStatus.run("idle", "服务重启，运行已中断", a.id);
   }
 }
@@ -319,4 +353,4 @@ function getLiveSession(accountId) {
   return null;
 }
 
-module.exports = { start, requestStart, requestStop, RUNNING, getLiveSession };
+module.exports = { start, requestStart, requestStop, RUNNING, getLiveSession, flushLog };
