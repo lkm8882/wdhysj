@@ -8,7 +8,7 @@ const http = require("node:http");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const { q, now, getSetting, setSetting, listRunsOfUser, RUN_LOG_MAX_CHARS } = require("./lib/db");
+const { q, now, getSetting, setSetting, listRunsOfUser, RUN_LOG_MAX_CHARS, cleanupOldLogs, LOG_RETENTION_DAYS } = require("./lib/db");
 const auth = require("./lib/auth");
 const engine = require("./lib/engine");
 const sched = require("./lib/scheduler");
@@ -1057,6 +1057,24 @@ function bootstrap() {
 
 bootstrap();
 sched.start();
+
+// 日志保留策略：删除 3 天前的运行/审计日志（统计与流水保留）。
+// 启动后延迟 30 秒清一次（避开启动登录高峰），之后每天清一次。
+function runLogCleanup() {
+  try {
+    const r = cleanupOldLogs();
+    if (r.runsRemoved || r.auditRemoved) {
+      console.log(
+        `[log-cleanup] 删除 ${LOG_RETENTION_DAYS} 天前运行记录 ${r.runsRemoved} 条` +
+        `（日志 ${(r.logCharsRemoved / 1e6).toFixed(1)}M 字）、审计日志 ${r.auditRemoved} 条`
+      );
+    }
+  } catch (e) {
+    console.log(`[log-cleanup] 清理失败，下次再试：${e.message}`);
+  }
+}
+setTimeout(runLogCleanup, 30 * 1000).unref();
+setInterval(runLogCleanup, 24 * 60 * 60 * 1000).unref();
 
 // 游戏兑换码自动同步：每 N 分钟从上游拉一次码表。
 // 码表是全局共享的，账号侧只存自己的尝试结果 —— 所以新码一入库，

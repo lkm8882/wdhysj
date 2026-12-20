@@ -385,4 +385,66 @@ function listRunsOfUser(userId, { limit = 20, beforeId = null, accountId = null 
   return stmt.all(...params);
 }
 
-module.exports = { db, q, getSetting, setSetting, now, appendRunLog, listRunsOfUser, RUN_LOG_MAX_CHARS };
+/**
+ * 日志保留策略：删除 3 天前的运行记录（含 log 本体，run_log_tails 级联删除）
+ * 与审计日志。只删日志类数据：account_stats 每日统计、ledger 流水一律保留，
+ * 今日收益统计不受影响。queued/running 的运行记录永不删（哪怕创建时间再早）。
+ * 空间回收：增量 vacuum 分批释放空闲页 + WAL checkpoint，不长时间阻塞托管；
+ * 老库 auto_vacuum=0 时先切到 INCREMENTAL 并 VACUUM 一次完成转换（仅首次）。
+ */
+const LOG_RETENTION_DAYS = 3;
+function cleanupOldLogs(retentionDays = LOG_RETENTION_DAYS) {
+  const cutoff = now() - retentionDays * 24 * 60 * 60 * 1000;
+  const before = db.prepare(
+    "SELECT COUNT(*) AS runs, COALESCE(SUM(LENGTH(log)),0) AS chars FROM runs WHERE created_at < ? AND status NOT IN ('queued','running')"
+  ).get(cutoff);
+  let auditRemoved = 0;
+  db.exec("BEGIN");
+  try {
+    // 尾巴表先显式删（不只依赖外键级联，防历史库 FK 状态不一致留孤儿行）
+    db.prepare(
+      `DELETE FROM run_log_tails WHERE run_id IN
+         (SELECT id FROM runs WHERE created_at < ? AND status NOT IN ('queued','running'))`
+    ).run(cutoff);
+    const r = db.prepare(
+      "DELETE FROM runs WHERE created_at < ? AND status NOT IN ('queued','running')"
+    ).run(cutoff);
+    try {
+      auditRemoved = Number(
+        db.prepare("DELETE FROM audit_logs WHERE created_at < ?").run(cutoff).changes
+      );
+    } catch { /* audit_logs 由 schema2 建表，未建时跳过 */ }
+    db.exec("COMMIT");
+    var runsRemoved = Number(r.changes);
+  } catch (e) {
+    try { db.exec("ROLLBACK"); } catch { /* 已回滚 */ }
+    throw e;
+  }
+  // 空间回收：分批增量 vacuum（每批 2000 页 ≈ 8MB），避免一次全量重写久占事件循环
+  let vacuumed = false;
+  try {
+    const autoVacuum = db.prepare("PRAGMA auto_vacuum").get().auto_vacuum;
+    const freelist = db.prepare("PRAGMA freelist_count").get().freelist_count;
+    if (freelist > 0) {
+      if (autoVacuum === 0) {
+        // 转换到增量模式必须 VACUUM 一次；之后每日清理只做增量释放
+        db.exec("PRAGMA auto_vacuum = INCREMENTAL");
+        db.exec("VACUUM");
+        vacuumed = true;
+      } else {
+        db.exec("PRAGMA incremental_vacuum(2000)");
+        vacuumed = true;
+      }
+    }
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  } catch { /* 回收失败不影响清理结果，下次再试 */ }
+  return {
+    cutoff,
+    runsRemoved,
+    logCharsRemoved: Number(before.chars),
+    auditRemoved,
+    vacuumed,
+  };
+}
+
+module.exports = { db, q, getSetting, setSetting, now, appendRunLog, listRunsOfUser, RUN_LOG_MAX_CHARS, cleanupOldLogs, LOG_RETENTION_DAYS };
