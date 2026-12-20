@@ -1,11 +1,14 @@
 {
   "name": "huayuan-idle",
-  "version": "0.1.0",
+  "version": "2.0.0",
   "private": true,
   "description": "自建《我的花园世界》挂机平台：用户 / 账号 / 计费 / 调度 / 日志",
-  "main": "server.js",
+  "main": "v2/server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node v2/server.js",
+    "start:v1": "node server.js"
   },
-  "engines": { "node": ">=22.19.0" }
+  "engines": {
+    "node": ">=22.19.0"
+  }
 }

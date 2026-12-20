@@ -1,17 +1,28 @@
 # 我的花园世界 · 挂机托管
 
-《我的花园世界》服务器端挂机程序：协议层直连游戏网关，在服务器上 24 小时自动运行，手机不用开游戏。带 Web 控制台（总览 / 设置 / 日志 / 账号 / 兑换码），移动端优先。
+《我的花园世界》服务器端挂机程序：协议层直连游戏网关，在服务器上 24 小时自动运行，手机不用开游戏。带 Web 控制台 2.0（总览 / 设置 / 日志 / 活动 / 兑换码 / 账号）与 MCP 工具入口，移动端优先。
 
-## 界面
+## 界面（2.0）
 
-| 总览 | 设置 | 日志 |
-|---|---|---|
-| ![总览](docs/images/inside-overview.png) | ![设置](docs/images/inside-settings.png) | ![日志](docs/images/inside-logs.png) |
+| 总览（移动） | 总览（桌面） | 设置 | 活动（深色） |
+|---|---|---|---|
+| ![总览](docs/images/v2-overview-mobile.png) | ![桌面总览](docs/images/v2-overview-desktop.png) | ![设置](docs/images/v2-settings-mobile.png) | ![活动](docs/images/v2-activities-dark.png) |
 
-- **总览**：账号状态、土地状态（空地/待浇水/生长/成熟）、今日收益、快捷操作、异常置顶提醒
-- **设置**：70 张模块卡按 日常 / 种植 / 订单 / 社交·公会 / 宠物 / 活动 分组，搜索、收藏置顶、整组批量开关、改动摘要
-- **日志**：运行记录与单次日志分离，只看异常 / 只看成功筛选 + 关键词搜索
-- **账号 / 兑换码**：登录状态、本地兑换码码表管理
+- **总览**：双账号一屏看清——今日全账号收益、每账号土地状态（成熟/生长/待浇水/空地）、今日收益、近 14 天金币走势、启停与自启；SSE 实时推送，断线自动轮询
+- **设置**：70 张模块卡按 日常 / 种植 / 订单 / 社交·公会 / 宠物 / 活动 分组，搜索、收藏置顶、整组批量开关、改动摘要、保存回读校验
+- **日志**：按账号筛选、只看异常、关键词搜索，运行中自动刷新，日志分色
+- **活动**：当前活动清单与自动化覆盖情况（专属模块 / 通用领取 / 待评估），挂机每轮自动探测
+- **兑换码**：分类（长期/周/小时）与过期状态、双账号共享码表、手动导入
+- 深浅色双主题，移动底部导航 / 桌面侧栏；1.x 控制台保留在 `/legacy/` 可回滚对照
+
+## 2.0 架构
+
+协议层与业务模块复用已实跑验证的 1.x 核心（`site/lib/`，未重写），重做的是 API 层与前端：
+
+- **后端** `site/v2/`：声明式路由、统一响应信封 `{ok,data}` / `{ok:false,error:{code,message}}`、配置读写校验 + 回读、日志游标分页、SSE 实时总览。默认只绑 `127.0.0.1`。
+- **前端** `site/public-v2/`：原生 HTML/CSS/JS 零依赖，移动优先。
+- **双入口（借鉴 QQ 农场 MCP 项目）**：Web 控制台给人用；`POST /mcp` 是 MCP（Model Context Protocol）Streamable HTTP 工具入口，AI 客户端可直接调用 `garden_overview` / `garden_today` / `garden_logs` / `garden_start` / `garden_stop` / `garden_preset`（支持 `dry_run` 预览）/ `garden_redeem_status` / `garden_activities` 管理托管。鉴权为 Bearer 令牌，首次启动生成在 `site/data/mcp-token`（权限 0600，不入库）。
+- **两种模式**：`node v2/server.js` 为验证模式（只读控制台，不启动调度器，不打断正式托管）；`GARDEN_V2_SCHEDULER=1 node v2/server.js` 为正式模式（调度器 + 兑换码同步 + 日志清理，接管托管）。
 
 ## 一键预设
 
@@ -37,11 +48,13 @@
 
 ```bash
 cd site
-node server.js
-# 控制台默认 http://127.0.0.1:8088
+# 正式托管（调度器 + 控制台，默认 http://127.0.0.1:8088）
+GARDEN_V2_SCHEDULER=1 node v2/server.js
+# 只看控制台不接管托管（验证模式，可换端口与正式进程并存）
+PORT=8089 node v2/server.js
 ```
 
-Windows 可直接运行 `site/start.cmd`。首次使用在控制台绑定游戏账号，开启「开机自启」后服务重启会自动恢复托管。
+Windows 可直接运行 `site/start.cmd`（2.0 正式模式）。首次使用在控制台绑定游戏账号，开启「开机自启」后服务重启会自动恢复托管。回滚 1.x：`node server.js`。
 
 ### 用 Muse 直接托管（免服务器）
 
@@ -57,6 +70,7 @@ Muse 会在它自己的机器上克隆仓库、启动服务并开启全自动托
 
 ```bash
 cd site
+node tools-test-v2-api.js
 node tools-test-runtime-v2.js
 node tools-test-modules2-regressions.js
 node tools-test-modules3-regressions.js
@@ -66,9 +80,11 @@ node tools-test-modules3-regressions.js
 
 ```
 site/
-  server.js          后端入口（控制台 API + 调度）
-  lib/               网关、引擎、业务模块、状态解码、兑换码
-  public/            控制台界面（原生 HTML/CSS/JS，零依赖）
+  v2/                2.0 后端（API 路由 / 工具层 / MCP 入口 / 服务入口）
+  public-v2/         2.0 控制台界面（原生 HTML/CSS/JS，零依赖）
+  server.js          1.x 后端入口（保留回滚）
+  public/            1.x 控制台界面（/legacy/）
+  lib/               网关、引擎、业务模块、状态解码、兑换码（1.x/2.0 共用）
   tools-test-*.js    离线回归测试
 docs/images/         界面截图
 ```

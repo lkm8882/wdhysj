@@ -51,3 +51,16 @@ site/.workbuddy-ai/
 site/tools-*.js
 !site/tools-test-*.js
 site/p17.js
+!site/v2/http.js
+!site/v2/api.js
+!site/v2/tools.js
+!site/v2/mcp.js
+!site/v2/server.js
+!site/public-v2/index.html
+!site/public-v2/app.css
+!site/public-v2/app.js
+!site/tools-test-v2-api.js
+!docs/images/v2-overview-mobile.png
+!docs/images/v2-overview-desktop.png
+!docs/images/v2-settings-mobile.png
+!docs/images/v2-activities-dark.png
