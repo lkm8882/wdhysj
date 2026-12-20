@@ -51,9 +51,10 @@ async function fetchOfficialCodes({ timeoutMs = 15000, pages = OFFICIAL_PAGES } 
       const resp = await fetch(url, {
         signal: ctrl.signal,
         headers: { "user-agent": "Mozilla/5.0 (compatible; garden-redeem-collector/1.0)" },
-      }).finally(() => clearTimeout(t));
-      if (!resp.ok) { errors.push(`${url} HTTP ${resp.status}`); continue; }
-      const html = await resp.text();
+      });
+      if (!resp.ok) { clearTimeout(t); errors.push(`${url} HTTP ${resp.status}`); continue; }
+      // 正文读取也受同一超时约束（此前 clearTimeout 太早，text() 可无限挂）
+      const html = await resp.text().finally(() => clearTimeout(t));
       for (const c of parseCodesFromText(html)) {
         if (!found.includes(c)) found.push(c);
       }

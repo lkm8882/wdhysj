@@ -283,6 +283,8 @@ function unusedCodesForAccount(accountId, maxFail = DEFAULT_MAX_FAIL) {
  */
 function recordAttempt(accountId, code, status, message) {
   const prev = S.attemptOf.get(accountId, code);
+  // 已成功/已领过不被后续失败覆盖（后台扫描与模块可能并发兑同一码）
+  if (prev && (prev.status === "success" || prev.status === "already_used") && status === "failed") return;
   const prevFail = Number(prev?.fail_count || 0);
   const failCount = status === "failed" ? prevFail + 1 : 0;
   S.upsertAttempt.run(accountId, code, status, String(message || "").slice(0, 300), now(), failCount);

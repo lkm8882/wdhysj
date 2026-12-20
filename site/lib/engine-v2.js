@@ -387,6 +387,11 @@ async function runEngine({
       };
       instrumentedSessions.add(value);
     }
+    // 直播兑换码后台扫描：会话一连上就启动，不等 redeemCode 模块排到
+    // （一轮模块要几分钟，20 点后的码约 15 分钟过期）。
+    if (value && typeof value.send === "function" && ids.includes("redeemCode")) {
+      try { require("./worldchat").startLiveScanner(value, account.id, log); } catch {}
+    }
     try { onSession?.(value); } catch {}
   };
 

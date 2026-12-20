@@ -444,23 +444,28 @@ registerModule("redeemCode", "兑换码", async ({ session, log, signal, opts, c
   let RC;
   try { RC = require("./redeemcodes"); } catch (e) { log(`[redeemCode] 码表模块不可用：${e.message}`); return; }
 
-  // 开跑前先补一次上游（5 分钟节流）：上游刚放的新码这一轮就能兑上，不用等定时器
-  try {
-    const r = await RC.syncIfStale(5 * 60 * 1000);
-    if (r && r.ok && r.added && r.added.length) log(`[redeemCode] 拉到 ${r.added.length} 个新码：${r.added.slice(0, 3).join(" / ")}${r.added.length > 3 ? " …" : ""}`);
-    else if (r && !r.ok) log(`[redeemCode] 上游同步失败（不影响用本地码表）：${String(r.message).slice(0, 60)}`);
-  } catch { /* 同步失败不影响用已有码表 */ }
-
-  // 世界频道只读扫描：抓直播兑换码入库（节流，推送实时解析），本轮即可兑换
+  // 世界频道只读扫描先行：直播码约 15 分钟过期，不能被 TapTap 同步堵在后面
+  // （2026-12-20 19:02 首晚：同步/进程中断导致 19 点码整轮没扫到）。
+  // 后台扫描器已在会话连接时启动（engine-v2），这里再补扫一次并本轮兑换。
   try {
     const WC = require("./worldchat");
-    WC.attachPushListener(session, log);
+    WC.startLiveScanner(session, account?.id, log);
     const scan = await WC.scanWorldChat(session, log);
     if (scan) log(`[worldChat] 扫描 ${scan.rooms} 个世界频道房，消息 ${scan.messages} 条，新码 ${scan.added.length} 个`);
   } catch (e) {
     if (isCriticalSessionError(e)) throw e;
     log(`[worldChat] 扫描失败（不影响兑换）：${String(e.message || e).slice(0, 80)}`);
   }
+
+  // 再补一次 TapTap 官方收集（5 分钟节流，20 秒超时不堵兑换）
+  try {
+    const r = await Promise.race([
+      RC.syncIfStale(5 * 60 * 1000),
+      new Promise((resolve) => setTimeout(() => resolve(null), 20000)),
+    ]);
+    if (r && r.ok && r.added && r.added.length) log(`[redeemCode] 拉到 ${r.added.length} 个新码：${r.added.slice(0, 3).join(" / ")}${r.added.length > 3 ? " …" : ""}`);
+    else if (r && !r.ok) log(`[redeemCode] 上游同步失败（不影响用本地码表）：${String(r.message).slice(0, 60)}`);
+  } catch { /* 同步失败不影响用已有码表 */ }
 
   const accId = Number(account?.id ?? 0);
   const maxFail = Number(cfg?.redeem_code?.max_fail ?? RC.DEFAULT_MAX_FAIL) || RC.DEFAULT_MAX_FAIL;
