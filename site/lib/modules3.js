@@ -12,6 +12,7 @@ const { registerModule } = engine;
 const gs = require("./gamestate");
 const oputil = require("./oputil");
 const flowers = require("./flowers");
+const actprobe = require("./actprobe");
 const flowerArtCatalog = require("../data/flowerart.json");
 
 const { sleep, stepDelay, step } = gs;
@@ -540,6 +541,8 @@ registerModule("actGeneric", "活动通用领取", async ({ session, log, signal
     acts = acts.slice().sort((a, b) => rank(a) - rank(b));
   }
   log(`[活动] 进行中 ${acts.length} 个${prio.length ? "（按优先级排序）" : ""}`);
+  // 活动探测：记录清单、识别新活动与未覆盖玩法（只读 DS，不发请求）
+  try { actprobe.probe(acts, log); } catch { /* 探测失败不影响领奖 */ }
   let total = 0;
   for (const a of acts) {
     if (signal?.aborted) return;
