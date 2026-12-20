@@ -117,6 +117,7 @@ lastScanAt: 0,
 lastIdxByRoom: new Map(),
 channelRid: null,
 attached: new WeakSet(),
+pushTexts: 0, // 推送收到的聊天条数（诊断：历史窗不推进时推送是唯一实时源）
 };
 
 function scanIntervalMs(now = Date.now()) {
@@ -148,18 +149,20 @@ log(`[worldChat] getChannelId 失败（跳过频道房）：${String(e.message |
 }
 }
 
-let rooms = 0;
+let rooms = 0, maxIdxSeen = 0;
 const allTexts = [];
 for (const type of ROOM_TYPES) {
 const rid = type === "6"? (state.channelRid?? roomType2Rid["6"]): roomType2Rid[type];
 if (rid == null) continue;
 const roomId = `${type}:${rid}`;
 try {
-const resp = await session.send("im.enter",
-{ roomId, lastIdx: state.lastIdxByRoom.get(roomId) || 0}, 10000);
+// lastIdx 恒传 0 拉完整历史窗：频次投票需要整窗计数；传 maxIdx 时
+// 19:34-19:36 三次扫描返回完全相同的 200 条，疑似窗口不推进。
+const resp = await session.send("im.enter", { roomId, lastIdx: 0 }, 10000);
 rooms++;
 const { texts, maxIdx} = collectMessages(resp?.["27"]?? resp);
 allTexts.push(...texts);
+if (maxIdx > maxIdxSeen) maxIdxSeen = maxIdx;
 if (maxIdx) state.lastIdxByRoom.set(roomId, maxIdx);
 } catch (e) {
 if (e?.code === "GS_RATE_LIMIT" || e?.code === "GS_SESSION_EXPIRED" || e?.code === "GS_STALE_SESSION") throw e;
@@ -180,7 +183,7 @@ if (fresh.length) {
 RC.upsertCodes(fresh.map((code) => ({ code, created_at: new Date().toISOString()})));
 log(`[worldChat] 世界频道抓到 ${fresh.length} 个新疑似兑换码：${fresh.join(" / ")}`);
 }
-return { rooms, messages, added: fresh, ranked: ranked.slice(0, 10)};
+return { rooms, messages, added: fresh, ranked: ranked.slice(0, 10), maxIdx: maxIdxSeen};
 }
 
 /* ---------------- 立即兑换 ---------------- */
@@ -236,6 +239,7 @@ if (typeof payload === "string") { try { obj = JSON.parse(payload);} catch { ret
 if (!obj || typeof obj!== "object") return;
 const { texts} = collectMessages(obj);
 if (!texts.length) return;
+state.pushTexts += texts.length;
 const now = Date.now();
 const ready = [];
 for (const r of rankCandidates(texts)) {
@@ -282,7 +286,7 @@ if (busy || session.closed || !session.ready || !isLiveWindow()) return;
 busy = true;
 try {
 const scan = await scanWorldChat(session, log, { force: true });
-if (scan) log(`[worldChat] 后台扫描 ${scan.rooms} 个房，消息 ${scan.messages} 条，新码 ${scan.added.length} 个`);
+if (scan) log(`[worldChat] 后台扫描 ${scan.rooms} 个房，消息 ${scan.messages} 条，新码 ${scan.added.length} 个，maxIdx=${scan.maxIdx}，推送累计 ${state.pushTexts} 条`);
 if (scan?.added?.length) await redeemCodesNow(session, accountId, scan.added, log);
 } catch (e) {
 log(`[worldChat] 后台扫描失败：${String(e?.message || e).slice(0, 80)}`);
@@ -295,7 +299,10 @@ tick();
 }, 60 * 1000);
 if (typeof timer.unref === "function") timer.unref();
 log("[worldChat] 直播时段后台扫描已启动（19-22 点每 60 秒，抓到即兑）");
-tick(); // 连上先扫一次，不等第一个 60 秒
+// 连上先扫一次不等 60 秒，但延迟 15 秒避开登录/首模块竞态
+//（19:33 首扫与会话恢复撞车，getChannelId 被拒 code=5000）。
+const first = setTimeout(tick, 15000);
+if (typeof first.unref === "function") first.unref();
 return true;
 }
 
