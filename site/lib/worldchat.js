@@ -53,8 +53,8 @@ if (/^[\u4e00-\u9fa5]{7,8}$/.test(tok) && !/[吗呢没]$|码出来|兑换|图纸
 return [...new Set(out)];
 }
 
-/** 从 DS 27 块（或任意嵌套对象）收集聊天消息文本与最大 idx */
-function collectMessages(node, acc = { texts: [], maxIdx: 0}, depth = 0) {
+/** 从 DS 27 块（或任意嵌套对象）收集聊天消息文本与 idx 范围 */
+function collectMessages(node, acc = { texts: [], maxIdx: 0, minIdx: 0 }, depth = 0) {
 if (!node || typeof node!== "object" || depth > 6) return acc;
 // IIMMsg 形状：有 content(8) 且有 roomType(6) 或 roomId(1)
 if (typeof node["8"] === "string" && (node["6"]!== undefined || node["1"]!== undefined)) {
@@ -63,6 +63,7 @@ if (!rt || ROOM_TYPES.includes(rt)) {
 acc.texts.push(node["8"]);
 const idx = Number(node["11"]) || 0;
 if (idx > acc.maxIdx) acc.maxIdx = idx;
+if (idx && (!acc.minIdx || idx < acc.minIdx)) acc.minIdx = idx;
 }
 return acc;
 }
@@ -160,7 +161,8 @@ try {
 // 19:34-19:36 三次扫描返回完全相同的 200 条，疑似窗口不推进。
 const resp = await session.send("im.enter", { roomId, lastIdx: 0 }, 10000);
 rooms++;
-const { texts, maxIdx} = collectMessages(resp?.["27"]?? resp);
+const { texts, maxIdx, minIdx } = collectMessages(resp?.["27"]?? resp);
+log(`[worldChat] 房 ${roomId} 历史 ${texts.length} 条 idx ${minIdx}-${maxIdx}`);
 allTexts.push(...texts);
 if (maxIdx > maxIdxSeen) maxIdxSeen = maxIdx;
 if (maxIdx) state.lastIdxByRoom.set(roomId, maxIdx);
@@ -235,8 +237,12 @@ const seen = new Map(); // code -> {count, lastAt, done}
 const handle = (payload) => {
 try {
 let obj = payload;
-if (typeof payload === "string") { try { obj = JSON.parse(payload);} catch { return;}}
+// 网关二进制帧以 Buffer 抛出，先按 utf8 JSON 尝试解码
+if (Buffer.isBuffer(payload)) { try { obj = JSON.parse(payload.toString("utf8"));} catch { return;}}
+else if (typeof payload === "string") { try { obj = JSON.parse(payload);} catch { return;}}
 if (!obj || typeof obj!== "object") return;
+// 服务端主动请求帧形状 {e:"request", d:{...}}，解包到 d
+if (obj.e === "request" && obj.d && typeof obj.d === "object") obj = obj.d;
 const { texts} = collectMessages(obj);
 if (!texts.length) return;
 state.pushTexts += texts.length;
