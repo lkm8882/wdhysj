@@ -2,13 +2,19 @@
   "name": "huayuan-idle",
   "version": "2.0.0",
   "private": true,
-  "description": "自建《我的花园世界》挂机平台：用户 / 账号 / 计费 / 调度 / 日志",
+  "description": "《我的花园世界》挂机托管：全自动种花/订单/公会/活动/兑换码，Web 控制台 2.0 + MCP 入口",
   "main": "v2/server.js",
   "scripts": {
     "start": "node v2/server.js",
-    "start:v1": "node server.js"
+    "start:v1": "node server.js",
+    "test": "node tools-test-v2-api.js && node tools-test-modules2-regressions.js && node tools-test-modules3-regressions.js && node tools-test-redeem-expiry.js && node tools-test-redeem-nixi.js && node tools-test-redeem-419g.js && node tools-test-redeem-miniprogram.js && node tools-test-worldchat.js && node tools-test-runstate.js && node tools-test-actprobe.js"
   },
   "engines": {
     "node": ">=22.19.0"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lkm8882/wdhysj.git"
+  },
+  "homepage": "https://github.com/lkm8882/wdhysj"
 }

@@ -79,11 +79,11 @@ function bootstrapFormal() {
   const auth = require("../lib/auth");
   const { now } = require("../lib/db");
   if (q.stats.get().users === 0) {
-    const pass = process.env.ADMIN_PASS || "admin12345";
+    const pass = process.env.ADMIN_PASS || require("crypto").randomBytes(9).toString("base64url");
     const id = Number(q.insertUser.run("admin", auth.hashPassword(pass), "admin", 600, now()).lastInsertRowid);
     q.insertLedger.run(id, 600, "bootstrap", null, now());
     console.log("=".repeat(56));
-    console.log("  首次启动，已创建管理员 admin（密码见 ADMIN_PASS 或默认）");
+    console.log(`  首次启动，已创建管理员 admin，密码：${pass}`);
     console.log("  登录后请立刻修改密码");
     console.log("=".repeat(56));
   }

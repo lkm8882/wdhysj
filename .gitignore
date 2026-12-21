@@ -64,3 +64,9 @@ site/p17.js
 !docs/images/v2-overview-desktop.png
 !docs/images/v2-settings-mobile.png
 !docs/images/v2-activities-dark.png
+
+# 环境与本地凭据
+.env
+.env.*
+*.pem
+*.key

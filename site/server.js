@@ -1040,7 +1040,7 @@ const server = http.createServer(async (req, res) => {
 
 function bootstrap() {
   if (q.stats.get().users === 0) {
-    const pass = process.env.ADMIN_PASS || "admin12345";
+    const pass = process.env.ADMIN_PASS || require("crypto").randomBytes(9).toString("base64url");
     const id = Number(
       q.insertUser.run("admin", auth.hashPassword(pass), "admin", 600, now()).lastInsertRowid
     );
