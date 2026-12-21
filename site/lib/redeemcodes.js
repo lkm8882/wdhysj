@@ -102,6 +102,8 @@ const S = {
                   THEN excluded.kind ELSE game_redeem_codes.kind END,
       source = COALESCE(game_redeem_codes.source, excluded.source),
       expires_at = CASE WHEN excluded.kind = 'long' THEN NULL
+                        WHEN excluded.source = '419g' AND excluded.expires_at IS NOT NULL
+                        THEN excluded.expires_at
                         WHEN game_redeem_codes.kind IS NULL OR game_redeem_codes.kind = 'unknown'
                         THEN excluded.expires_at ELSE game_redeem_codes.expires_at END
   `),
@@ -191,6 +193,7 @@ function normalizeCodes(raw) {
     let createdAt = null;
     let kind = null;
     let source = null;
+    let expiresAt = null;
     if (typeof it === "string") {
       code = it.trim();
     } else if (it && typeof it === "object") {
@@ -199,11 +202,12 @@ function normalizeCodes(raw) {
       createdAt = it.created_at ?? it.createdAt ?? null;
       kind = KINDS.includes(it.kind) ? it.kind : null;
       source = typeof it.source === "string" && it.source ? it.source.slice(0, 32) : null;
+      expiresAt = Number.isFinite(Number(it.expires_at)) && Number(it.expires_at) > 0 ? Number(it.expires_at) : null;
     }
     if (!code || !CODE_RE.test(code)) { invalid++; continue; }
     if (seen.has(code)) { dup++; continue; }
     seen.add(code);
-    out.push({ code, sourceId, createdAt, kind, source });
+    out.push({ code, sourceId, createdAt, kind, source, expiresAt });
   }
   return { list: out, invalid, dup };
 }
@@ -221,7 +225,7 @@ function upsertCodes(raw) {
     const kind = classifyCode({ kind: c.kind, source: c.source, createdMs: baseMs });
     S.upsertCode.run(
       c.code, c.sourceId, c.createdAt, t,
-      kind, c.source || (c.sourceId != null ? "legacy" : "manual"), expiryFor(kind, baseMs),
+      kind, c.source || (c.sourceId != null ? "legacy" : "manual"), c.expiresAt != null ? c.expiresAt : expiryFor(kind, baseMs),
     );
     if (exists) updated++;
     else created++;
@@ -258,7 +262,7 @@ async function syncLatest() {
     const added = [...codes, ...hourlyCodes, ...entries.map((e) => e.code)].filter((c) => !before.has(c));
     const r = {
       ok: errors.length === 0 || codes.length + hourlyCodes.length + entries.length > 0,
-      message: `官方收集：抓到 ${codes.length + hourlyCodes.length + entries.length} 个码（论坛小时码 ${hourlyCodes.length}，小程序 ${entries.length}），新增 ${added.length} 个，码表共 ${S.countCodes.get().n} 个`
+      message: `官方收集：抓到 ${codes.length + hourlyCodes.length + entries.length} 个码（论坛小时码 ${hourlyCodes.length}，小程序/419g ${entries.length}），新增 ${added.length} 个，码表共 ${S.countCodes.get().n} 个`
         + (errors.length ? `（部分页面失败：${errors.join("; ")}）` : ""),
       summary, added,
     };

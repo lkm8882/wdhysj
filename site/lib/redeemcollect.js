@@ -19,6 +19,10 @@
  *    （长期/通用码）、mid=2103 花园整点礼包（周码+各整点直播码，帖子原地更新）。
  *    实测 2026-12-21：接口可达，但内容最新停在 2026-06（疑似停更），故只导入
  *    未过期条目（长期码除外）；若恢复更新，直播时段自动高频抓取。
+ * 5. 419g 小程序 game_codes 接口（用户 2026-12-21 提供，id=2216）：实测当晚
+ *    整点码实时更新（条目带 create_time/overdue_time/时段窗），是目前最及时的
+ *    小时码渠道。openid 为用户个人标识，只存本地 site/data/.419g-openid
+ *    （chmod 600，不入库），代码运行时从文件读；文件不存在则跳过该渠道。
  */
 
 const OFFICIAL_PAGES = [
@@ -122,6 +126,108 @@ async function fetchMiniProgramCodes({ timeoutMs = 15000, mids = MINIPROGRAM_MID
   return { entries, errors };
 }
 
+/* ---------------- 419g 小程序渠道（用户提供，整点码实时更新） ---------------- */
+const GAME419_API = "https://www.419g.com/api/index/game_codes";
+const GAME419_HEADERS = {
+  "user-agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 27_2_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.81(0x18005130) NetType/WIFI Language/zh_CN",
+  referer: "https://servicewechat.com/wx42b1b157a850f5c8/72/page-frame.html",
+  "content-type": "application/x-www-form-urlencoded",
+};
+// 请求克制：直播时段 ≥60s 一次、平时 ≥30 分钟（与 syncIfStale 的 90s 节流叠加）
+let game419LastFetch = 0;
+
+/** 419g 条目分类：overdue=0 无过期设置→长期；带时段窗/点礼包→小时；其余期礼包→周码 */
+function classify419Item(item) {
+  if (!item || Number(item.overdue) !== 1) return "long";
+  if (/\d{1,2}:\d{2}/.test(String(item.text || "")) || /点礼包/.test(String(item.title || ""))) return "hourly";
+  return "weekly";
+}
+
+/** 时段窗起始时刻（北京时间当日 HH:MM → epoch ms）；无窗返回 null */
+function windowStartMs(text, nowMs) {
+  const m = /(\d{1,2}):(\d{2})/.exec(String(text || ""));
+  if (!m) return null;
+  const bj = new Date(nowMs + 8 * 3600 * 1000);
+  return Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate(), Number(m[1]), Number(m[2])) - 8 * 3600 * 1000;
+}
+
+/**
+ * 解析 419g list → [{code,kind,source,created_at,expires_at}]。
+ * 实测规律（2026-12-21 晚）：整点码在时段开始前约 45 分钟就出现在列表，
+ * 提前试兑回 333 且烧失败次数，故时段未开始的小时码先不入库（下一轮轮询再收）；
+ * 抖音服/支付宝服专属码对微信账号回 331 不属于本区服，默认只收全渠道
+ * （REDEEM_419G_ALL_PLATFORMS=1 收全部）；过期时刻用源站 overdue_time。
+ */
+function parse419Items(list, nowMs = Date.now()) {
+  const byCode = new Map();
+  for (const it of Array.isArray(list) ? list : []) {
+    const code = String(it && it.code || "").trim();
+    if (!/^[一-鿿A-Za-z0-9]{4,16}$/.test(code)) continue;
+    if (process.env.REDEEM_419G_ALL_PLATFORMS !== "1" && it.platformtitle && it.platformtitle !== "全渠道") continue;
+    const overdueMs = Number(it.overdue_time) > 0 ? Number(it.overdue_time) * 1000 : null;
+    if (Number(it.overdue) === 1 && overdueMs && overdueMs <= nowMs) continue; // 源站标注已过期
+    if (classify419Item(it) === "hourly") {
+      const ws = windowStartMs(it.text, nowMs);
+      if (ws && ws > nowMs) continue; // 时段未开始，暂不入库避免提前试兑烧次数
+    }
+    const prev = byCode.get(code);
+    const score = (x) => (x.platformtitle === "全渠道" ? 2 : 0) + (Number(x.create_time) || 0) / 1e12;
+    if (!prev || score(it) > score(prev)) byCode.set(code, it);
+  }
+  return [...byCode.values()]
+    .sort((a, b) => (Number(b.create_time) || 0) - (Number(a.create_time) || 0))
+    .map((it) => {
+      const kind = classify419Item(it);
+      const createdMs = (Number(it.create_time) || nowMs / 1000) * 1000;
+      const ws = kind === "hourly" ? windowStartMs(it.text, nowMs) : null;
+      return {
+        code: String(it.code).trim(),
+        kind,
+        source: "419g",
+        // 小时码条目常提前数小时预置，入库时间取时段起始，避免按预置时间算过期
+        created_at: new Date(ws && ws > createdMs ? ws : createdMs).toISOString(),
+        expires_at: Number(it.overdue) === 1 && Number(it.overdue_time) > 0 ? Number(it.overdue_time) * 1000 : null,
+      };
+    });
+}
+
+function read419Openid() {
+  try {
+    const fs = require("fs");
+    const path = require("path");
+    const p = path.join(__dirname, "..", "data", ".419g-openid");
+    const v = fs.readFileSync(p, "utf8").trim();
+    return v || null;
+  } catch { return null; }
+}
+
+async function fetch419Codes({ timeoutMs = 15000, nowMs = Date.now(), openid = undefined } = {}) {
+  const entries = [];
+  const errors = [];
+  if (process.env.REDEEM_419G === "0") return { entries, errors };
+  const oid = openid !== undefined ? openid : read419Openid();
+  if (!oid) return { entries, errors }; // 未配置 openid 文件则静默跳过
+  const throttleMs = isLiveWindow(nowMs) ? 60 * 1000 : 30 * 60 * 1000;
+  if (nowMs - game419LastFetch < throttleMs) return { entries, errors };
+  game419LastFetch = nowMs;
+  try {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), timeoutMs);
+    const resp = await fetch(GAME419_API, {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: GAME419_HEADERS,
+      body: new URLSearchParams({ id: "2216", openid: oid }),
+    });
+    if (!resp.ok) { clearTimeout(t); errors.push(`419g HTTP ${resp.status}`); return { entries, errors }; }
+    const json = await resp.json().finally(() => clearTimeout(t));
+    entries.push(...parse419Items(json && json.data && json.data.list, nowMs));
+  } catch (e) {
+    errors.push(`419g ${e.message}`);
+  }
+  return { entries, errors };
+}
+
 async function fetchOfficialCodes({ timeoutMs = 15000, pages = OFFICIAL_PAGES, forumPages = FORUM_PAGES } = {}) {
   const found = [];
   const hourly = [];
@@ -152,10 +258,13 @@ async function fetchOfficialCodes({ timeoutMs = 15000, pages = OFFICIAL_PAGES, f
   }
   const mini = await fetchMiniProgramCodes({ timeoutMs });
   errors.push(...mini.errors);
-  return { codes: found, hourlyCodes: hourly, entries: mini.entries, errors };
+  const g419 = await fetch419Codes({ timeoutMs });
+  errors.push(...g419.errors);
+  return { codes: found, hourlyCodes: hourly, entries: [...g419.entries, ...mini.entries], errors };
 }
 
 module.exports = {
   OFFICIAL_PAGES, FORUM_PAGES, isLiveWindow, parseCodesFromText, fetchOfficialCodes,
   MINIPROGRAM_MIDS, classifyMiniTitle, parseMiniProgramPosts, fetchMiniProgramCodes,
+  classify419Item, parse419Items, fetch419Codes,
 };
