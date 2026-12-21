@@ -97,10 +97,12 @@ const S = {
       source_id = COALESCE(game_redeem_codes.source_id, excluded.source_id),
       source_created_at = COALESCE(game_redeem_codes.source_created_at, excluded.source_created_at),
       synced_at = excluded.synced_at,
-      kind = CASE WHEN game_redeem_codes.kind IS NULL OR game_redeem_codes.kind = 'unknown'
+      kind = CASE WHEN excluded.kind = 'long' THEN 'long'
+                  WHEN game_redeem_codes.kind IS NULL OR game_redeem_codes.kind = 'unknown'
                   THEN excluded.kind ELSE game_redeem_codes.kind END,
       source = COALESCE(game_redeem_codes.source, excluded.source),
-      expires_at = CASE WHEN game_redeem_codes.kind IS NULL OR game_redeem_codes.kind = 'unknown'
+      expires_at = CASE WHEN excluded.kind = 'long' THEN NULL
+                        WHEN game_redeem_codes.kind IS NULL OR game_redeem_codes.kind = 'unknown'
                         THEN excluded.expires_at ELSE game_redeem_codes.expires_at END
   `),
   codeByCode: db.prepare("SELECT * FROM game_redeem_codes WHERE code = ?"),
@@ -242,7 +244,7 @@ async function syncLatest() {
   }
   try {
     const { fetchOfficialCodes } = require("./redeemcollect");
-    const { codes, hourlyCodes = [], errors } = await fetchOfficialCodes();
+    const { codes, hourlyCodes = [], entries = [], errors } = await fetchOfficialCodes();
     const before = new Set(S.allCodes.all().map((c) => c.code));
     const summary = upsertCodes([
       ...codes.map((code) => ({
@@ -251,11 +253,12 @@ async function syncLatest() {
       ...hourlyCodes.map((code) => ({
         code, created_at: new Date().toISOString(), kind: "hourly", source: "taptap-forum",
       })),
+      ...entries, // 小程序渠道自带 kind/source/created_at（过期条目已在收集器过滤）
     ]);
-    const added = [...codes, ...hourlyCodes].filter((c) => !before.has(c));
+    const added = [...codes, ...hourlyCodes, ...entries.map((e) => e.code)].filter((c) => !before.has(c));
     const r = {
-      ok: errors.length === 0 || codes.length + hourlyCodes.length > 0,
-      message: `官方收集：抓到 ${codes.length + hourlyCodes.length} 个码（论坛小时码 ${hourlyCodes.length}），新增 ${added.length} 个，码表共 ${S.countCodes.get().n} 个`
+      ok: errors.length === 0 || codes.length + hourlyCodes.length + entries.length > 0,
+      message: `官方收集：抓到 ${codes.length + hourlyCodes.length + entries.length} 个码（论坛小时码 ${hourlyCodes.length}，小程序 ${entries.length}），新增 ${added.length} 个，码表共 ${S.countCodes.get().n} 个`
         + (errors.length ? `（部分页面失败：${errors.join("; ")}）` : ""),
       summary, added,
     };

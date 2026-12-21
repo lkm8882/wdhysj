@@ -14,6 +14,11 @@
  * 本模块抓 TapTap 官方公开页（周码）+ 直播时段论坛最新帖（玩家转发小时码，只认显式标注），解析
  * 「兑换码：<中文/字母数字>」并入库；不抓任何第三方聚合站，
  * 不绕过登录/付费墙。抓取失败不影响挂机，下一周期重试。
+ *
+ * 4. 「我花园攻略」微信小程序（用户 2026-12-21 提供接口）：mid=2082 花园礼包区
+ *    （长期/通用码）、mid=2103 花园整点礼包（周码+各整点直播码，帖子原地更新）。
+ *    实测 2026-12-21：接口可达，但内容最新停在 2026-06（疑似停更），故只导入
+ *    未过期条目（长期码除外）；若恢复更新，直播时段自动高频抓取。
  */
 
 const OFFICIAL_PAGES = [
@@ -47,6 +52,76 @@ function parseCodesFromText(text) {
   return out;
 }
 
+/* ---------------- 「我花园攻略」小程序渠道（用户提供） ---------------- */
+const MINIPROGRAM_API = "https://ap.561gm.top/SFreeMetas/selectContents";
+const MINIPROGRAM_MIDS = [2082, 2103]; // 2082 礼包区（长期/通用） 2103 整点礼包（周码/小时码）
+const MINIPROGRAM_HEADERS = {
+  "user-agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 27_2_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.80(0x18005022) NetType/WIFI Language/zh_CN",
+  referer: "https://servicewechat.com/wx9193680b3da7f5cb/2/page-frame.html",
+  "content-type": "application/x-www-form-urlencoded",
+};
+// 请求克制：整点分类直播时段 ≥60s 一次、平时 ≥30 分钟；礼包区 ≥6 小时
+const miniLastFetch = new Map();
+function miniThrottleMs(mid, nowMs) {
+  if (mid === 2103) return isLiveWindow(nowMs) ? 60 * 1000 : 30 * 60 * 1000;
+  return 6 * 3600 * 1000;
+}
+
+function classifyMiniTitle(title, mid) {
+  const t = String(title || "");
+  if (/周码|周礼包/.test(t)) return "weekly";
+  if (/长期/.test(t)) return "long";
+  if (mid === 2103) return "hourly"; // 整点/抖音/支付宝/全渠道礼包均为时段码
+  return "unknown"; // 礼包区「新增/通用」：按 30 天有效试兑
+}
+
+/** 解析小程序帖子 → [{code,kind,source,created_at}]；过期条目直接丢弃（长期码除外） */
+function parseMiniProgramPosts(posts, mid, nowMs = Date.now()) {
+  const out = [];
+  const seen = new Set();
+  for (const p of Array.isArray(posts) ? posts : []) {
+    const code = String(p && p.text || "").trim();
+    if (!/^[一-鿿A-Za-z0-9]{4,16}$/.test(code) || seen.has(code)) continue;
+    const kind = classifyMiniTitle(p.title, mid);
+    const modifiedMs = Number(p.modified) > 0 ? Number(p.modified) * 1000 : nowMs;
+    const ageMs = nowMs - modifiedMs;
+    if (kind === "hourly" && ageMs > 36 * 3600 * 1000) continue; // 小时码次日中午过期
+    if (kind === "weekly" && ageMs > 7 * 24 * 3600 * 1000) continue;
+    if (kind === "unknown" && ageMs > 30 * 24 * 3600 * 1000) continue;
+    seen.add(code);
+    out.push({ code, kind, source: "miniprogram", created_at: new Date(modifiedMs).toISOString() });
+  }
+  return out;
+}
+
+async function fetchMiniProgramCodes({ timeoutMs = 15000, mids = MINIPROGRAM_MIDS, nowMs = Date.now() } = {}) {
+  const entries = [];
+  const errors = [];
+  if (process.env.REDEEM_MINIPROGRAM === "0") return { entries, errors };
+  for (const mid of mids) {
+    if (nowMs - (miniLastFetch.get(mid) || 0) < miniThrottleMs(mid, nowMs)) continue;
+    miniLastFetch.set(mid, nowMs);
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), timeoutMs);
+      const resp = await fetch(MINIPROGRAM_API, {
+        method: "POST",
+        signal: ctrl.signal,
+        headers: MINIPROGRAM_HEADERS,
+        body: new URLSearchParams({
+          searchParams: JSON.stringify({ mid }), limit: "10", page: "1", order: "created",
+        }),
+      });
+      if (!resp.ok) { clearTimeout(t); errors.push(`miniprogram mid=${mid} HTTP ${resp.status}`); continue; }
+      const json = await resp.json().finally(() => clearTimeout(t));
+      entries.push(...parseMiniProgramPosts(json && json.data, mid, nowMs));
+    } catch (e) {
+      errors.push(`miniprogram mid=${mid} ${e.message}`);
+    }
+  }
+  return { entries, errors };
+}
+
 async function fetchOfficialCodes({ timeoutMs = 15000, pages = OFFICIAL_PAGES, forumPages = FORUM_PAGES } = {}) {
   const found = [];
   const hourly = [];
@@ -75,7 +150,12 @@ async function fetchOfficialCodes({ timeoutMs = 15000, pages = OFFICIAL_PAGES, f
       errors.push(`${url} ${e.message}`);
     }
   }
-  return { codes: found, hourlyCodes: hourly, errors };
+  const mini = await fetchMiniProgramCodes({ timeoutMs });
+  errors.push(...mini.errors);
+  return { codes: found, hourlyCodes: hourly, entries: mini.entries, errors };
 }
 
-module.exports = { OFFICIAL_PAGES, FORUM_PAGES, isLiveWindow, parseCodesFromText, fetchOfficialCodes };
+module.exports = {
+  OFFICIAL_PAGES, FORUM_PAGES, isLiveWindow, parseCodesFromText, fetchOfficialCodes,
+  MINIPROGRAM_MIDS, classifyMiniTitle, parseMiniProgramPosts, fetchMiniProgramCodes,
+};
