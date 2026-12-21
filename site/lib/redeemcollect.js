@@ -23,6 +23,11 @@
  *    整点码实时更新（条目带 create_time/overdue_time/时段窗），是目前最及时的
  *    小时码渠道。openid 为用户个人标识，只存本地 site/data/.419g-openid
  *    （chmod 600，不入库），代码运行时从文件读；文件不存在则跳过该渠道。
+ * 6. nixishidai 小程序 codes.php 接口（用户 2026-12-21 提供，channel=official/
+ *    alipay/douyin）：实测当晚三渠道均实时更新、无需鉴权（无 openid/签名），
+ *    整点码在时段开始后约 1 分钟上架（419g 为提前约 45 分钟预置，两者互为
+ *    备份；当晚 official 缺 20 点码而 419g 有）。默认只收 official（全渠道），
+ *    alipay/douyin 专属码对微信账号回 331，REDEEM_NIXI_ALL_CHANNELS=1 才收。
  */
 
 const OFFICIAL_PAGES = [
@@ -228,6 +233,111 @@ async function fetch419Codes({ timeoutMs = 15000, nowMs = Date.now(), openid = u
   return { entries, errors };
 }
 
+/* ---------------- nixishidai 小程序渠道（用户提供，无需鉴权） ---------------- */
+const NIXI_API = "https://hysj.nixishidai.cn/admin/api/codes.php";
+const NIXI_HEADERS = {
+  "user-agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 27_2_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.81(0x18005131) NetType/WIFI Language/zh_CN",
+  referer: "https://servicewechat.com/wx2e964158173b387e/57/page-frame.html",
+  "content-type": "application/json",
+};
+// 请求克制：直播时段 ≥60s 一次、平时 ≥30 分钟（与 syncIfStale 的 90s 节流叠加）
+let nixiLastFetch = 0;
+
+/** nixi 时间串 "2026-12-21 22:20:02"（北京时间）→ epoch ms；解析失败 null */
+function parseBjTime(s) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/.exec(String(s || ""));
+  if (!m) return null;
+  return Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) - 8 * 3600 * 1000;
+}
+
+/**
+ * nixi 条目分类：按 expire-create 跨度——整点码当晚 23:59 过期（<2 天）、
+ * 周码约 7 天、长期码过期年份为 2030/2056/2080。无过期时刻时看时段窗。
+ */
+function classifyNixiItem(item) {
+  const c = parseBjTime(item && item.create_time);
+  const e = parseBjTime(item && item.expire_time);
+  if (c && e && e > c) {
+    const span = e - c;
+    if (span <= 2 * 24 * 3600 * 1000) return "hourly";
+    if (span <= 14 * 24 * 3600 * 1000) return "weekly";
+    return "long";
+  }
+  if (/\d{1,2}:\d{2}/.test(String(item && item.description || ""))) return "hourly";
+  return "unknown";
+}
+
+/** 小时码有效过期点：源站标当晚 23:59，但实测次日上午仍可兑，取次日 12:00（北京时间） */
+function hourlyGraceExpiryMs(createdMs) {
+  const bj = new Date(createdMs + 8 * 3600 * 1000);
+  const addDay = bj.getUTCHours() >= 12 ? 1 : 0;
+  return Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate() + addDay, 12, 0, 0) - 8 * 3600 * 1000;
+}
+
+/**
+ * 解析 nixi 列表 → [{code,kind,source,created_at,expires_at}]。
+ * 过滤：is_active!=1、已过有效过期点、时段窗未开始的预置小时码（防提前试兑烧次数）。
+ */
+function parseNixiItems(list, nowMs = Date.now()) {
+  const out = [];
+  const seen = new Set();
+  for (const it of Array.isArray(list) ? list : []) {
+    const code = String(it && it.code || "").trim();
+    if (!/^[一-鿿A-Za-z0-9]{4,16}$/.test(code) || seen.has(code)) continue;
+    if (it.is_active != null && Number(it.is_active) !== 1) continue;
+    const kind = classifyNixiItem(it);
+    const createdMs = parseBjTime(it.create_time) || nowMs;
+    const srcExpireMs = parseBjTime(it.expire_time);
+    let expiresAt = null;
+    if (kind === "hourly") expiresAt = Math.max(srcExpireMs || 0, hourlyGraceExpiryMs(createdMs));
+    else if (kind !== "long") expiresAt = srcExpireMs;
+    if (expiresAt && expiresAt <= nowMs) continue; // 已过期不入库
+    if (kind === "hourly") {
+      const ws = windowStartMs(it.description, nowMs);
+      // 时段未开始（今晚稍后）暂不收；次日上午昨晚码的窗在今晚属误判，不拦
+      if (ws && ws > nowMs && ws - nowMs <= 6 * 3600 * 1000) continue;
+    }
+    seen.add(code);
+    out.push({
+      code, kind, source: "nixi",
+      created_at: new Date(createdMs).toISOString(),
+      expires_at: expiresAt,
+    });
+  }
+  return out.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+}
+
+async function fetchNixiCodes({ timeoutMs = 15000, nowMs = Date.now(), channels = null } = {}) {
+  const entries = [];
+  const errors = [];
+  if (process.env.REDEEM_NIXI === "0") return { entries, errors };
+  // 默认只收 official（全渠道）；alipay/douyin 专属码对微信账号回 331 不试
+  const chans = channels || (process.env.REDEEM_NIXI_ALL_CHANNELS === "1"
+    ? ["official", "alipay", "douyin"] : ["official"]);
+  const throttleMs = isLiveWindow(nowMs) ? 60 * 1000 : 30 * 60 * 1000;
+  if (nowMs - nixiLastFetch < throttleMs) return { entries, errors };
+  nixiLastFetch = nowMs;
+  const seen = new Set();
+  for (const ch of chans) {
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), timeoutMs);
+      const resp = await fetch(`${NIXI_API}?channel=${encodeURIComponent(ch)}`, {
+        signal: ctrl.signal,
+        headers: NIXI_HEADERS,
+      });
+      if (!resp.ok) { clearTimeout(t); errors.push(`nixi ${ch} HTTP ${resp.status}`); continue; }
+      const json = await resp.json().finally(() => clearTimeout(t));
+      for (const e of parseNixiItems(json, nowMs)) {
+        if (!seen.has(e.code)) { seen.add(e.code); entries.push(e); }
+      }
+    } catch (e) {
+      errors.push(`nixi ${ch} ${e.message}`);
+    }
+  }
+  return { entries, errors };
+}
+
 async function fetchOfficialCodes({ timeoutMs = 15000, pages = OFFICIAL_PAGES, forumPages = FORUM_PAGES } = {}) {
   const found = [];
   const hourly = [];
@@ -260,11 +370,14 @@ async function fetchOfficialCodes({ timeoutMs = 15000, pages = OFFICIAL_PAGES, f
   errors.push(...mini.errors);
   const g419 = await fetch419Codes({ timeoutMs });
   errors.push(...g419.errors);
-  return { codes: found, hourlyCodes: hourly, entries: [...g419.entries, ...mini.entries], errors };
+  const nixi = await fetchNixiCodes({ timeoutMs });
+  errors.push(...nixi.errors);
+  return { codes: found, hourlyCodes: hourly, entries: [...g419.entries, ...nixi.entries, ...mini.entries], errors };
 }
 
 module.exports = {
   OFFICIAL_PAGES, FORUM_PAGES, isLiveWindow, parseCodesFromText, fetchOfficialCodes,
   MINIPROGRAM_MIDS, classifyMiniTitle, parseMiniProgramPosts, fetchMiniProgramCodes,
   classify419Item, parse419Items, fetch419Codes,
+  classifyNixiItem, parseNixiItems, fetchNixiCodes,
 };
