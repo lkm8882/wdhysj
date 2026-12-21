@@ -26,6 +26,46 @@ const MAX_MODULE_TIMEOUT_MS = 30 * 60 * 1000;
 const MODULE_FAIL_LIMIT = 3;
 const MODULE_FAIL_COOLDOWN_MS = 60 * 60 * 1000;
 
+// 2026-12-21 运行数据优化：平台约每 15 分钟替换整机，一轮 51 个模块
+// 经常跑不完，尾部活动模块 24h 只执行 30 次、头部 187 次。对策：
+//  1) 高价值/时效模块（土地、订单、每日、兑换码）每轮优先；
+//  2) 其余模块按持久化游标轮换起点，重启后从上次断点继续；
+//  3) 慢且低频收益的模块节流（活动通用领取单轮平均 102 秒、
+//     花游太空 60 秒、荣誉殿 22 秒），把窗口让给土地与订单。
+const PRIORITY_HEAD = [
+  "landPlant", "residentOrders", "satinOrders", "decorateOrders",
+  "customerOrders", "courtOrder", "dailySign", "tasks", "mail",
+  "waterDropsFull", "benefitBox", "redeemCode",
+];
+const MODULE_THROTTLE_MS = {
+  actGeneric: 20 * 60 * 1000,
+  actSpace: 6 * 60 * 60 * 1000,
+  actCelebrity: 6 * 60 * 60 * 1000,
+  actCabinet: 60 * 60 * 1000,
+  actShihua: 60 * 60 * 1000,
+  actHuajian: 60 * 60 * 1000,
+  actCyclicVase: 60 * 60 * 1000,
+  actSilkFlower: 60 * 60 * 1000,
+  actMerge: 60 * 60 * 1000,
+  actYule: 60 * 60 * 1000,
+  teamOrders: 60 * 60 * 1000,
+  guildFlowerShow: 12 * 60 * 60 * 1000,
+};
+
+/** 本轮模块顺序：优先头部 + 其余从持久化游标处轮换 */
+function orderedModuleIds(accountId, ids) {
+  const head = PRIORITY_HEAD.filter((id) => ids.includes(id));
+  const rest = ids.filter((id) => !head.includes(id));
+  if (!rest.length) return head;
+  let start = 0;
+  try {
+    const cursor = require("./runstate").get(`cursor:${accountId}`);
+    const idx = rest.indexOf(cursor?.next);
+    if (idx > 0) start = idx;
+  } catch {}
+  return [...head, ...rest.slice(start), ...rest.slice(0, start)];
+}
+
 let gatewayFactory = null;
 
 function setGateway(factory) {
@@ -439,7 +479,26 @@ async function runEngine({
 
       log(`[engine-v2] 第 ${round} 轮`);
       let reconnectAfterRound = false;
-      for (const id of ids) {
+      const roundIds = orderedModuleIds(account.id, ids);
+      for (const id of roundIds) {
+        // 游标推进到下一个非头部模块：整机被替换后从断点继续，
+        // 尾部模块不再永远排不到。
+        if (!PRIORITY_HEAD.includes(id)) {
+          try {
+            const rest = ids.filter((x) => !PRIORITY_HEAD.includes(x));
+            const next = rest[(rest.indexOf(id) + 1) % rest.length];
+            require("./runstate").set(`cursor:${account.id}`, { next });
+          } catch {}
+        }
+        const throttleMs = MODULE_THROTTLE_MS[id];
+        if (throttleMs) {
+          try {
+            const rs = require("./runstate");
+            const key = `throttle:${account.id}:${id}`;
+            if (rs.throttled(key, throttleMs)) continue;
+            rs.mark(key);
+          } catch {}
+        }
         throwIfAborted(signal);
         const module = legacy.getModule(id);
         if (!module) {
@@ -601,5 +660,7 @@ module.exports = {
   isOncePerDay: (id) => ONCE_PER_DAY.has(String(id)),
   isSessionExpired: legacy.isSessionExpired,
   resolveOpts: legacy.resolveOpts,
+  orderedModuleIds,
+  MODULE_THROTTLE_MS,
   runEngine,
 };

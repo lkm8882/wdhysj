@@ -296,13 +296,25 @@ function nextMidnight() {
 }
 
 function markDailySkip(key, reason) {
-  dailySkips.set(key, { until: nextMidnight(), reason: String(reason || "已达上限").slice(0, 40) });
+  const entry = { until: nextMidnight(), reason: String(reason || "已达上限").slice(0, 40) };
+  dailySkips.set(key, entry);
+  // 落盘：整机约 15 分钟被平台替换一次，内存标记丢失会让已达上限的
+  // 模块每轮重发注定失败的 op（2026-12-21 实查）。
+  try { require("./runstate").set(`dailySkip:${key}`, entry); } catch {}
 }
 
 function isDailySkipped(key) {
-  const s = dailySkips.get(key);
+  let s = dailySkips.get(key);
+  if (!s) {
+    try { s = require("./runstate").get(`dailySkip:${key}`); } catch {}
+    if (s) dailySkips.set(key, s);
+  }
   if (!s) return null;
-  if (Date.now() > s.until) { dailySkips.delete(key); return null; }
+  if (Date.now() > s.until) {
+    dailySkips.delete(key);
+    try { require("./runstate").del(`dailySkip:${key}`); } catch {}
+    return null;
+  }
   return s;
 }
 

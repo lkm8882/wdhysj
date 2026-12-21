@@ -40,10 +40,12 @@ function numKeys(obj) {
 async function step(session, log, op, body = {}, tag = "", timeoutMs = 12000) {
   try {
     const v = await session.send(op, body, timeoutMs);
+    if (session) session.__lastStepError = null;
     const n = v ? Object.keys(v).length : 0;
     log(`${tag || op} → ${n ? n + " 段" : "空"}`);
     return v;
   } catch (e) {
+    if (session) session.__lastStepError = String(e?.message || e);
     // 调度控制信号不是业务拒绝：交给引擎统一停轮、取消或重连。
     if (e?.code === "GS_RATE_LIMIT" || e?.code === "GATEWAY_ABORTED" || e?.code === "ABORTED") throw e;
     if (require("./engine").isSessionExpired(e)) throw e;

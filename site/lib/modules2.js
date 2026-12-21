@@ -269,17 +269,19 @@ registerModule("roadGrow", "成长之路", async ({ session, log, signal, opts, 
 });
 
 // 主线剧情
-let storyBlockedDay = "";
-registerModule("storyMain", "主线剧情", async ({ session, log, signal, opts, cfg }) => {
-  const today = new Date().toDateString();
-  if (storyBlockedDay === today) { log("[storyMain] 解锁材料不足，今日不再重试"); return; }
+registerModule("storyMain", "主线剧情", async ({ session, log, signal, opts, cfg, account }) => {
+  // 按账号持久化：旧实现是双账号共享的内存变量，整机重启即失效、
+  // 且一个账号材料不足会误挡另一个账号（2026-12-21 实查）。
+  const rs = require("./runstate");
+  const blockedKey = `storyBlocked:${account?.id || ""}`;
+  if (rs.isToday(blockedKey)) { log("[storyMain] 解锁材料不足，今日不再重试"); return; }
   await step(session, log, "storyMain.enter", {}, "[storyMain] 看板");
   const maxUnlock = Number(cfg?.story_main_config?.max_unlocks_per_day ?? 0);
   const maxCycles = maxUnlock > 0 ? Math.min(50, Math.max(1, Math.floor(maxUnlock))) : 50;
   for (let i = 0; i < maxCycles; i++) {
     if (signal?.aborted) return;
     const v = await step(session, log, "storyMain.unlock", {}, "[storyMain] 解锁");
-    if (!v || !Object.keys(v).length) { storyBlockedDay = today; break; }
+    if (!v || !Object.keys(v).length) { rs.markToday(blockedKey); break; }
     if (i + 1 === maxCycles) log(`[storyMain] 达到单轮保护上限 ${maxCycles} 次`);
     await sleep(stepDelay(opts));
   }
@@ -1530,7 +1532,12 @@ function inTimeRange(start, end, d = new Date()) {
   return a <= b ? cur >= a && cur <= b : cur >= a || cur <= b; // 跨零点
 }
 
-const stealBadFriends = new Set(); // 关系失效好友，本进程内不再重试
+// 关系失效好友：持久化 7 天。旧实现只存内存，整机约 15 分钟重启一次，
+// 24h 重复查询「不是好友」155 次（2026-12-21 实查）。
+const stealBadFriends = {
+  has(uid) { return !!require("./runstate").get(`stealBad:${uid}`); },
+  add(uid) { require("./runstate").set(`stealBad:${uid}`, { until: Date.now() + 7 * 86400e3 }); },
+};
 registerModule("friendStealFull", "好友偷花", async ({ session, log, signal, opts, cfg, account }) => {
   const conf = cfg?.friend_steal || {};
   const flowers = require("./flowers");

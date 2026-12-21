@@ -510,11 +510,12 @@ async function collectActRewards(session, log, opts, act, maxTry = 12) {
     await sleep(Math.min(stepDelay(opts), 500));
   }
 
-  // 时间轴奖励
+  // 时间轴奖励：空响应同样视为无可领，立即停（旧实现空响应继续试满 8 次）
   for (let taskId = 1; taskId <= 8; taskId++) {
     try {
       const v = await session.send("act.recvTLAward", { batchId: bid, taskId }, 8000);
       if (v && Object.keys(v).length) got++;
+      else break;
     } catch (e) { rethrowControlError(e); break; }
     await sleep(Math.min(stepDelay(opts), 400));
   }
@@ -544,10 +545,19 @@ registerModule("actGeneric", "活动通用领取", async ({ session, log, signal
   // 活动探测：记录清单、识别新活动与未覆盖玩法（只读 DS，不发请求）
   try { actprobe.probe(acts, log); } catch { /* 探测失败不影响领奖 */ }
   let total = 0;
+  const rs = require("./runstate");
   for (const a of acts) {
     if (signal?.aborted) return;
+    // 无任务进度记录且无宝箱的活动（多为付费商店/礼包/抽奖）没有免费
+    // 可领项，旧实现仍逐个试 recv 1..6 + 时间轴 1..8，单轮平均 102 秒。
+    if (!gs.actTaskRcds(session, a.batchId).length && !a.boxCount) continue;
+    // 上次确认无可领的活动 45 分钟内不再全套试探（进度变化后自动过期重查）
+    const cacheKey = `actEmpty:${a.batchId}`;
+    if (rs.throttled(cacheKey, 45 * 60 * 1000)) continue;
     try { await session.send("act.refreshTask", { batchId: a.batchId }, 8000); } catch (e) { rethrowControlError(e); /* 无任务的活动 */ }
-    total += await collectActRewards(session, log, opts, a);
+    const got = await collectActRewards(session, log, opts, a);
+    total += got;
+    if (!got) rs.mark(cacheKey);
   }
   log(`[活动] 本轮合计领取 ${total} 次`);
 });
@@ -1633,12 +1643,12 @@ registerModule("zooFull", "喵屋", async ({ session, log, signal, opts, cfg }) 
  * 显式配置 zoo.elim_enabled=true 才走下面的旧 enter+结算路径（仍非真实消除，
  * 仅供人工调试协议，开启前请知悉 play 不会推进棋盘）。
  */
-let zooElimSkipLoggedDay = "";
-registerModule("zooGameElim", "喵屋消消乐", async ({ session, log, signal, opts, cfg }) => {
+registerModule("zooGameElim", "喵屋消消乐", async ({ session, log, signal, opts, cfg, account }) => {
   if (cfg?.zoo?.elim_enabled !== true) {
-    const today = new Date().toDateString();
-    if (zooElimSkipLoggedDay !== today) {
-      zooElimSkipLoggedDay = today;
+    const rs = require("./runstate");
+    const key = `zooElimLogged:${account?.id || ""}`;
+    if (!rs.isToday(key)) {
+      rs.markToday(key);
       log("[喵屋消消乐] 真实消除未实现（需完整棋盘 solver + 服务端校验验证），默认跳过，今日不再提示");
     }
     return;
@@ -1686,7 +1696,7 @@ function shelvesOf(market) {
   return s && typeof s === "object" ? s : {};
 }
 
-registerModule("flowerMarketFull", "花市", async ({ session, log, signal, opts, cfg }) => {
+registerModule("flowerMarketFull", "花市", async ({ session, log, signal, opts, cfg, account }) => {
   const conf = cfg?.flower_market || {};
   await step(session, log, "flowerMarket.enter", {}, "[花市] 进入");
   // 客户端仅 pendingIncome(127.1.2)>0 时 harvestIncome；无收益调用会被拒($argErr)
@@ -1712,7 +1722,10 @@ registerModule("flowerMarketFull", "花市", async ({ session, log, signal, opts
   // 2) 收收益已在进入后按 pendingIncome 收过一次，不重复调用
 
   // 3) 上架（auto_put）：按品质/花朵筛选背包花种
-  if (conf.auto_put && free.length) {
+  if (conf.auto_put && free.length
+    && require("./runstate").throttled(`marketPutFail:${account?.id || ""}`, 60 * 60 * 1000)) {
+    log("[花市] 上架失败退避中（1 小时内不再试），跳过上架");
+  } else if (conf.auto_put && free.length) {
     const bag = gs.bagOf(session);
     const pool = flowers.filter(flowers.fromBag(bag), {
       qualityFilter: conf.target_qualities,
@@ -1738,6 +1751,14 @@ registerModule("flowerMarketFull", "花市", async ({ session, log, signal, opts
           { shelfId: sid, flowerId: f.flower_id, count: cnt, priceIdx, password: conf.password || "" },
           `[花市] 上架 ${f.name}×${cnt} → 架${sid}`);
         if (v && Object.keys(v).length) put++;
+        else {
+          // 上架被拒（实查 code=2613，24h 约 230 次）：货架状态来自登录
+          // 快照可能已过期，继续对剩余货架逐个试只会连环失败。本轮停上架，
+          // 1 小时后再探（期间货架售出/状态刷新后可恢复）。
+          require("./runstate").mark(`marketPutFail:${account?.id || ""}`);
+          log("[花市] 上架被拒，本轮停止上架，1 小时后再试");
+          break;
+        }
         await sleep(stepDelay(opts));
       }
       log(`[花市] 上架 ${put} 个货架（策略 ${conf.strategy || "quality"}）`);
@@ -2077,7 +2098,7 @@ function orderGuard(conf, log, tag) {
 }
 
 // 居民订单：orderFlower 系列（块 105 = IOrderFlowerTot{orderFlower:0:{orderMap:1:{[boxId]:IFlowerOrder}}}）
-registerModule("residentOrders", "居民订单", async ({ session, log, signal, opts, cfg }) => {
+registerModule("residentOrders", "居民订单", async ({ session, log, signal, opts, cfg, account }) => {
   const conf = cfg?.resident_orders || {};
   if (!orderGuard(conf, log, "居民订单")) return;
   await step(session, log, "orderFlower.enter", {}, "[居民订单] 看板");
@@ -2088,6 +2109,7 @@ registerModule("residentOrders", "居民订单", async ({ session, log, signal, 
   const limit = Math.max(1, Number(conf.daily_finish_limit ?? 50) || 50);
   const qf = (conf.quality_filter || []).map(Number).filter(Boolean);
   let done = 0;
+  let frequentStreak = 0;
   for (const boxId of boxIds) {
     if (signal?.aborted || done >= limit) break;
     const order = orderMap[String(boxId)] || {};
@@ -2097,10 +2119,27 @@ registerModule("residentOrders", "居民订单", async ({ session, log, signal, 
       continue;
     }
     const v = await step(session, log, "orderFlower.finishOrder", { boxId }, `[居民订单] 交单 ${boxId}`);
-    if (v && Object.keys(v).length) done++;
-    await sleep(stepDelay(opts));
+    if (v && Object.keys(v).length) { done++; frequentStreak = 0; }
+    else if (/操作频繁/.test(session.__lastStepError || "")) {
+      // 实查模式 F→OK→OK→F→F→F：首单常失败、中间能成、连交后进
+      // 操作频繁窗口。连续 3 次频繁才停，保留中间的成功机会，
+      // 砍掉窗口内的无效重试（24h 曾刷 783 次失败）。
+      if (++frequentStreak >= 3) {
+        log("[居民订单] 连续操作频繁，本轮提前结束，下轮再交");
+        break;
+      }
+    } else frequentStreak = 0;
+    await sleep(Math.max(stepDelay(opts), 3000));
   }
-  // 领订单奖励
+  // 领订单奖励：已领过的 target 每轮重发只会回「已领取」（24h 178 次），
+  // 本轮有新交单才可能有新奖励；无交单时每小时最多探一次。
+  const rs = require("./runstate");
+  const rwdKey = `residentRwd:${account?.id || ""}`;
+  if (!done && rs.throttled(rwdKey, 60 * 60 * 1000)) {
+    log(`[居民订单] 本轮 ${done}/${boxIds.length} 单（上限 ${limit}）`);
+    return;
+  }
+  rs.mark(rwdKey);
   for (const target of [1, 2, 3]) {
     const v = await step(session, log, "orderFlower.recvOrderRwd", { target }, `[居民订单] 领奖 target=${target}`);
     if (!v || !Object.keys(v).length) break;
@@ -2212,11 +2251,12 @@ registerModule("customerOrders", "顾客订单", async ({ session, log, signal, 
 });
 
 // 组团订单（team_order_config 全参数）
-let teamEndedDay = "";
-registerModule("teamOrders", "组团订单", async ({ session, log, signal, opts, cfg }) => {
+registerModule("teamOrders", "组团订单", async ({ session, log, signal, opts, cfg, account }) => {
   const conf = cfg?.team_order_config || {};
   if (!orderGuard(conf, log, "组团订单")) return;
-  if (teamEndedDay === new Date().toDateString()) { log("[组团] 本期挑战已结束，今日不再重试"); return; }
+  const rs = require("./runstate");
+  const endedKey = `teamEnded:${account?.id || ""}`;
+  if (rs.isToday(endedKey)) { log("[组团] 本期挑战已结束，今日不再重试"); return; }
 
   // 已有存储订单直接取
   const team = gs.block(session, 107)?.["0"] || {};
@@ -2278,7 +2318,7 @@ registerModule("teamOrders", "组团订单", async ({ session, log, signal, opts
   if (state === 0) {
     // status=0 未生成订单：refreshOrder 生成/换花后再读状态
     const gen = await step(session, log, "orderTeam.refreshOrder", {}, "[组团] 生成订单");
-    if (!gen || !Object.keys(gen).length) teamEndedDay = new Date().toDateString();
+    if (!gen || !Object.keys(gen).length) rs.markToday(endedKey);
     await sleep(stepDelay(opts));
     state = teamState();
     log(`[组团] 当前状态 ${state}（1待接/2进行中/3可领奖）`);
@@ -3088,8 +3128,7 @@ function guildFlowerFilter(conf, pool) {
 }
 
 // 公会建设：金币 / 元宝 / 视频 三种建设
-let guildBuildQuotaDay = "";
-registerModule("guildBuild", "公会建设", async ({ session, log, signal, opts, cfg }) => {
+registerModule("guildBuild", "公会建设", async ({ session, log, signal, opts, cfg, account }) => {
   const conf = cfg?.guild || {};
   const goldCnt = Math.max(0, Number(conf.build_gold_count ?? 4));
   const dmdCnt = Math.max(0, Number(conf.build_yuanbao_count ?? 0));
@@ -3097,17 +3136,18 @@ registerModule("guildBuild", "公会建设", async ({ session, log, signal, opts
 
   // 视频建设客户端走 usr.share{shareId:14,ext:{opType:1,id:1}}；金币 id2/元宝 id3 走 fml.bld
   // code=383 实测为当日建设配额用完（视频+金币共享），当日不再重试
-  const today = new Date().toDateString();
-  if (guildBuildQuotaDay === today) { log("[建设] 今日配额已用完，明日再建"); return; }
+  const rs = require("./runstate");
+  const quotaKey = `guildBuildQuota:${account?.id || ""}`;
+  if (rs.isToday(quotaKey)) { log("[建设] 今日配额已用完，明日再建"); return; }
   if (conf.build_video) {
     const v = await step(session, log, "usr.share", { shareId: 14, ext: { opType: 1, id: 1 } }, "[建设] 视频建设");
     if (v && Object.keys(v).length) await sleep(stepDelay(opts));
-    else guildBuildQuotaDay = today;
+    else rs.markToday(quotaKey);
   }
-  for (let i = 0; guildBuildQuotaDay !== today && i < goldCnt; i++) {
+  for (let i = 0; !rs.isToday(quotaKey) && i < goldCnt; i++) {
     if (signal?.aborted) return;
     const v = await step(session, log, "fml.bld", { id: 2 }, `[建设] 金币 ${i + 1}/${goldCnt}`);
-    if (!v || !Object.keys(v).length) { guildBuildQuotaDay = today; break; }
+    if (!v || !Object.keys(v).length) { rs.markToday(quotaKey); break; }
     await sleep(stepDelay(opts));
   }
   for (let i = 0; i < dmdCnt; i++) {
