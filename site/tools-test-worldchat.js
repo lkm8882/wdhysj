@@ -41,4 +41,35 @@ assert.strictEqual(WC.beijingHour(Date.UTC(2026, 11, 20, 11, 0)), 19);
 assert.strictEqual(WC.isLiveWindow(Date.UTC(2026, 11, 20, 11, 0)), true);
 assert.strictEqual(WC.isLiveWindow(Date.UTC(2026, 11, 20, 3, 0)), false);
 
+// 探针层（2026-12-21 第二晚 0/4）：真码只出现 1 次也要能试兑，闲聊词过滤
+const probeMsgs = [
+  { text: "折叶为舟载香而去", idx: 100 },
+  { text: "冬至将临精灵花信", idx: 101 },
+  { text: "不进公会别加好友", idx: 102 },
+  { text: "谢谢宝摸满下车啦", idx: 103 },
+  { text: "是啥啊姐妹们", idx: 104 },
+  { text: "求冬至花灵搭子", idx: 105 },
+  { text: "咏花成诗情满冬日", idx: 106 },
+];
+ranked = WC.rankCandidates(probeMsgs, live);
+const probes = WC.probeCandidates(ranked);
+assert.deepStrictEqual(
+  probes.map((r) => r.code).sort(),
+  ["冬至将临精灵花信", "咏花成诗情满冬日", "折叶为舟载香而去"].sort(),
+  "探针应只取整条 8 字非闲聊候选",
+);
+// 句子中夹的 8 字词元不是整条刷码，不探针
+ranked = WC.rankCandidates([{ text: "快兑 冬庭拾趣花影从容 谢谢", idx: 200 }], live);
+assert.strictEqual(WC.probeCandidates(ranked).length, 0, "非整条消息不探针");
+// 探针限量且按新旧排序
+ranked = WC.rankCandidates([
+  { text: "春风十里不如花开", idx: 1 },
+  { text: "夏雨初晴荷香满塘", idx: 2 },
+  { text: "秋月无边桂子飘香", idx: 3 },
+  { text: "冬雪初融梅影横窗", idx: 4 },
+], live);
+const capped = WC.probeCandidates(ranked);
+assert.strictEqual(capped.length, 3);
+assert.strictEqual(capped[0].code, "冬雪初融梅影横窗");
+
 console.log("tools-test-worldchat: all passed");
