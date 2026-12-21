@@ -6,6 +6,9 @@
  * 2) 喵屋消消乐：默认跳过、不发任何请求、当日只提示一次。
  * 3) 培育 code=301：材料不足汇总当日只提示一次，但每轮仍重试（补齐自动继续）。
  */
+// 当日提示标记经 runstate 落盘（2026-12-21）；加载引擎前指向临时文件，
+// 保证同日重跑仍 hermetic，也不污染生产 data/runstate.json。
+process.env.GARDEN_RUNSTATE_FILE = require("node:path").join(require("node:os").tmpdir(), `runstate-test-flowerbattle-${process.pid}.json`);
 const engine = require("./lib/engine");
 const captured = {};
 const _orig = engine.registerModule;

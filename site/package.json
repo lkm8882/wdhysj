@@ -7,7 +7,7 @@
   "scripts": {
     "start": "node v2/server.js",
     "start:v1": "node server.js",
-    "test": "node tools-test-v2-api.js && node tools-test-modules2-regressions.js && node tools-test-modules3-regressions.js && node tools-test-redeem-expiry.js && node tools-test-redeem-nixi.js && node tools-test-redeem-419g.js && node tools-test-redeem-miniprogram.js && node tools-test-worldchat.js && node tools-test-runstate.js && node tools-test-actprobe.js"
+    "test": "node tools-test-v2-api.js && node tools-test-modules2-regressions.js && node tools-test-modules3-regressions.js && node tools-test-redeem-expiry.js && node tools-test-redeem-nixi.js && node tools-test-redeem-419g.js && node tools-test-redeem-miniprogram.js && node tools-test-worldchat.js && node tools-test-runstate.js && node tools-test-actprobe.js && node tools-test-runtime-v2.js && node tools-test-flowerbattle-elim.js"
   },
   "engines": {
     "node": ">=22.19.0"

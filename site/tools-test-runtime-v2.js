@@ -1,6 +1,10 @@
 "use strict";
 
 // Entirely offline: synthetic tickets, in-memory sessions, and a mocked socket.
+// Daily-skip marks persist via runstate (2026-12-21); point it at a temp file
+// before loading the engine so reruns stay hermetic and production state in
+// data/runstate.json is never polluted with synthetic account ids.
+process.env.GARDEN_RUNSTATE_FILE = require("node:path").join(require("node:os").tmpdir(), `runstate-test-runtime-v2-${process.pid}.json`);
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
