@@ -16,5 +16,6 @@
     "type": "git",
     "url": "https://github.com/lkm8882/wdhysj.git"
   },
-  "homepage": "https://github.com/lkm8882/wdhysj"
+  "homepage": "https://github.com/lkm8882/wdhysj",
+  "license": "MIT"
 }

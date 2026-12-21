@@ -13,7 +13,9 @@ const gs = require("./gamestate");
 const oputil = require("./oputil");
 const flowers = require("./flowers");
 const actprobe = require("./actprobe");
-const flowerArtCatalog = require("../data/flowerart.json");
+// data/ 不入库（本地运行数据）；花艺名称表缺失时用 itemId 兜底，保证全新克隆能启动
+let flowerArtCatalog = {};
+try { flowerArtCatalog = require("../data/flowerart.json"); } catch {}
 
 const { sleep, stepDelay, step } = gs;
 

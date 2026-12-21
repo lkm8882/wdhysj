@@ -39,7 +39,7 @@ GARDEN_V2_SCHEDULER=1 node v2/server.js
 PORT=8089 node v2/server.js
 ```
 
-Windows 可运行 `site/start.cmd`。首次启动创建管理员 `admin`：密码取环境变量 `ADMIN_PASS`，未设置则随机生成并打印在启动日志，登录后请修改。控制台默认只绑 `127.0.0.1`，不要直接暴露公网。账号数据与日志在本地 `site/data/`，不入库；运行日志只保留最近 3 天。
+Windows 可运行 `site/start.cmd`。首次启动创建管理员，默认账号密码 `admin` / `admin`（可用环境变量 `ADMIN_PASS` 覆盖），登录后在控制台自行修改密码。控制台默认只绑 `127.0.0.1`，不要直接暴露公网。账号数据与日志在本地 `site/data/`，不入库；运行日志只保留最近 3 天。
 
 离线回归测试（不登录游戏）：`cd site && npm test`
 

@@ -79,7 +79,7 @@ function bootstrapFormal() {
   const auth = require("../lib/auth");
   const { now } = require("../lib/db");
   if (q.stats.get().users === 0) {
-    const pass = process.env.ADMIN_PASS || require("crypto").randomBytes(9).toString("base64url");
+    const pass = process.env.ADMIN_PASS || "admin";
     const id = Number(q.insertUser.run("admin", auth.hashPassword(pass), "admin", 600, now()).lastInsertRowid);
     q.insertLedger.run(id, 600, "bootstrap", null, now());
     console.log("=".repeat(56));
