@@ -242,15 +242,20 @@ async function syncLatest() {
   }
   try {
     const { fetchOfficialCodes } = require("./redeemcollect");
-    const { codes, errors } = await fetchOfficialCodes();
+    const { codes, hourlyCodes = [], errors } = await fetchOfficialCodes();
     const before = new Set(S.allCodes.all().map((c) => c.code));
-    const summary = upsertCodes(codes.map((code) => ({
-      code, created_at: new Date().toISOString(), kind: "weekly", source: "taptap",
-    })));
-    const added = codes.filter((c) => !before.has(c));
+    const summary = upsertCodes([
+      ...codes.map((code) => ({
+        code, created_at: new Date().toISOString(), kind: "weekly", source: "taptap",
+      })),
+      ...hourlyCodes.map((code) => ({
+        code, created_at: new Date().toISOString(), kind: "hourly", source: "taptap-forum",
+      })),
+    ]);
+    const added = [...codes, ...hourlyCodes].filter((c) => !before.has(c));
     const r = {
-      ok: errors.length === 0 || codes.length > 0,
-      message: `官方收集：抓到 ${codes.length} 个码，新增 ${added.length} 个，码表共 ${S.countCodes.get().n} 个`
+      ok: errors.length === 0 || codes.length + hourlyCodes.length > 0,
+      message: `官方收集：抓到 ${codes.length + hourlyCodes.length} 个码（论坛小时码 ${hourlyCodes.length}），新增 ${added.length} 个，码表共 ${S.countCodes.get().n} 个`
         + (errors.length ? `（部分页面失败：${errors.join("; ")}）` : ""),
       summary, added,
     };
@@ -269,6 +274,9 @@ let lastFetchAt = 0;
 let inflight = null;
 
 async function syncIfStale(maxAgeMs = 5 * 60 * 1000) {
+  // 直播时段论坛小时码窗口仅约 15 分钟，节流收紧到 90 秒
+  const h = new Date(Date.now() + 8 * 3600 * 1000).getUTCHours();
+  if (h >= 19 && h <= 22) maxAgeMs = Math.min(maxAgeMs, 90 * 1000);
   if (inflight) return inflight;
   if (Date.now() - lastFetchAt < maxAgeMs) return null;
   lastFetchAt = Date.now();

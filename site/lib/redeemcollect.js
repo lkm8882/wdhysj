@@ -11,7 +11,7 @@
  *     （看直播或游戏世界频道）拿到后经后台/聊天手动导入本地码表。
  *  3. 游戏内长期码（设置→兑换码）：一次性导入即可，码表已有。
  *
- * 本模块只抓 TapTap 官方公开页（低频，默认 6 小时一次），解析
+ * 本模块抓 TapTap 官方公开页（周码）+ 直播时段论坛最新帖（玩家转发小时码，只认显式标注），解析
  * 「兑换码：<中文/字母数字>」并入库；不抓任何第三方聚合站，
  * 不绕过登录/付费墙。抓取失败不影响挂机，下一周期重试。
  */
@@ -20,6 +20,12 @@ const OFFICIAL_PAGES = [
   "https://www.taptap.cn/app/739104/topic?type=official",
   "https://www.taptap.cn/app/739104/topic?type=official&page=2",
 ];
+// 论坛最新帖（含玩家帖）：直播时段玩家可能转发小时码，只认显式「兑换码：XXX」
+const FORUM_PAGES = ["https://www.taptap.cn/app/739104/topic"];
+function isLiveWindow(now = Date.now()) {
+  const h = new Date(now + 8 * 3600 * 1000).getUTCHours();
+  return h >= 19 && h <= 22;
+}
 
 /** 从官方帖子 HTML/文本中提取兑换码。只认「兑换码：XXX」明确标注，避免误抓正文。 */
 function parseCodesFromText(text) {
@@ -41,10 +47,16 @@ function parseCodesFromText(text) {
   return out;
 }
 
-async function fetchOfficialCodes({ timeoutMs = 15000, pages = OFFICIAL_PAGES } = {}) {
+async function fetchOfficialCodes({ timeoutMs = 15000, pages = OFFICIAL_PAGES, forumPages = FORUM_PAGES } = {}) {
   const found = [];
+  const hourly = [];
   const errors = [];
-  for (const url of pages) {
+  const jobs = [
+    ...pages.map((url) => ({ url, hourly: false })),
+    // 论坛页只在直播时段抓（小时码 15 分钟窗口），非直播时段不增加请求
+    ...(isLiveWindow() ? forumPages.map((url) => ({ url, hourly: true })) : []),
+  ];
+  for (const { url, hourly: isHourly } of jobs) {
     try {
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -56,13 +68,14 @@ async function fetchOfficialCodes({ timeoutMs = 15000, pages = OFFICIAL_PAGES } 
       // 正文读取也受同一超时约束（此前 clearTimeout 太早，text() 可无限挂）
       const html = await resp.text().finally(() => clearTimeout(t));
       for (const c of parseCodesFromText(html)) {
-        if (!found.includes(c)) found.push(c);
+        if (isHourly) { if (!hourly.includes(c) && !found.includes(c)) hourly.push(c); }
+        else if (!found.includes(c)) found.push(c);
       }
     } catch (e) {
       errors.push(`${url} ${e.message}`);
     }
   }
-  return { codes: found, errors };
+  return { codes: found, hourlyCodes: hourly, errors };
 }
 
-module.exports = { OFFICIAL_PAGES, parseCodesFromText, fetchOfficialCodes };
+module.exports = { OFFICIAL_PAGES, FORUM_PAGES, isLiveWindow, parseCodesFromText, fetchOfficialCodes };
