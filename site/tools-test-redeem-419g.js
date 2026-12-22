@@ -33,4 +33,12 @@ assert.ok(out.every((e) => e.source === "419g" && e.created_at));
 assert.strictEqual(out[0].expires_at, Date.parse("2026-12-21T23:59:59+08:00")); // 源站过期时刻
 assert.strictEqual(out[2].expires_at, null); // 长期码无过期
 
+// 2026-12-22 实测：全渠道「7点礼包」text 只有过期时刻 "23:59"，窗首须由标题推 19:00
+const tonight = [{ code: "今晚七点整点码", title: "7点礼包", text: "23:59", platformtitle: "全渠道", overdue: 1, overdue_time: sec("2026-12-22T23:59:59+08:00"), create_time: sec("2026-12-22T09:23:00+08:00") }];
+assert.strictEqual(parse419Items(tonight, Date.parse("2026-12-22T18:40:00+08:00")).length, 0); // 时段未开始暂缓
+const at19 = parse419Items(tonight, Date.parse("2026-12-22T19:01:00+08:00"));
+assert.strictEqual(at19.length, 1);
+assert.strictEqual(at19[0].kind, "hourly");
+assert.strictEqual(at19[0].created_at, new Date(Date.parse("2026-12-22T19:00:00+08:00")).toISOString());
+
 console.log("tools-test-redeem-419g OK");

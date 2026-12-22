@@ -148,12 +148,28 @@ function classify419Item(item) {
   return "weekly";
 }
 
-/** 时段窗起始时刻（北京时间当日 HH:MM → epoch ms）；无窗返回 null */
-function windowStartMs(text, nowMs) {
-  const m = /(\d{1,2}):(\d{2})/.exec(String(text || ""));
-  if (!m) return null;
+/**
+ * 时段窗起始时刻（北京时间当日 → epoch ms）；无窗返回 null。
+ * text 形如 "19:00-20:00" 取窗首；但 2026-12-22 实测全渠道「7点礼包」
+ * text 只有一个 "23:59"（那是过期时刻而非窗首），误判会整晚不入库。
+ * 故：区间取首时刻；单时刻若与过期时刻同钟点则不是窗首；
+ * 标题「N点礼包」可推窗首（6点=18:00、7点=19:00…10点=22:00）。
+ */
+function windowStartMs(text, nowMs, title = "", overdueMs = null) {
   const bj = new Date(nowMs + 8 * 3600 * 1000);
-  return Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate(), Number(m[1]), Number(m[2])) - 8 * 3600 * 1000;
+  const at = (h, min) => Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate(), h, min) - 8 * 3600 * 1000;
+  const s = String(text || "");
+  const range = /(\d{1,2}):(\d{2})\s*[-~至]\s*\d{1,2}:\d{2}/.exec(s);
+  if (range) return at(Number(range[1]), Number(range[2]));
+  const tm = /(\d{1,2})点礼包/.exec(String(title || ""));
+  if (tm) { const n = Number(tm[1]); return at(n < 12 ? n + 12 : n, 0); }
+  const m = /(\d{1,2}):(\d{2})/.exec(s);
+  if (!m) return null;
+  if (overdueMs) {
+    const ob = new Date(overdueMs + 8 * 3600 * 1000);
+    if (ob.getUTCHours() === Number(m[1]) && ob.getUTCMinutes() === Number(m[2])) return null;
+  }
+  return at(Number(m[1]), Number(m[2]));
 }
 
 /**
@@ -172,7 +188,7 @@ function parse419Items(list, nowMs = Date.now()) {
     const overdueMs = Number(it.overdue_time) > 0 ? Number(it.overdue_time) * 1000 : null;
     if (Number(it.overdue) === 1 && overdueMs && overdueMs <= nowMs) continue; // 源站标注已过期
     if (classify419Item(it) === "hourly") {
-      const ws = windowStartMs(it.text, nowMs);
+      const ws = windowStartMs(it.text, nowMs, it.title, overdueMs);
       if (ws && ws > nowMs) continue; // 时段未开始，暂不入库避免提前试兑烧次数
     }
     const prev = byCode.get(code);
@@ -184,7 +200,7 @@ function parse419Items(list, nowMs = Date.now()) {
     .map((it) => {
       const kind = classify419Item(it);
       const createdMs = (Number(it.create_time) || nowMs / 1000) * 1000;
-      const ws = kind === "hourly" ? windowStartMs(it.text, nowMs) : null;
+      const ws = kind === "hourly" ? windowStartMs(it.text, nowMs, it.title, Number(it.overdue_time) > 0 ? Number(it.overdue_time) * 1000 : null) : null;
       return {
         code: String(it.code).trim(),
         kind,
@@ -293,7 +309,7 @@ function parseNixiItems(list, nowMs = Date.now()) {
     else if (kind !== "long") expiresAt = srcExpireMs;
     if (expiresAt && expiresAt <= nowMs) continue; // 已过期不入库
     if (kind === "hourly") {
-      const ws = windowStartMs(it.description, nowMs);
+      const ws = windowStartMs(it.description, nowMs, "", srcExpireMs);
       // 时段未开始（今晚稍后）暂不收；次日上午昨晚码的窗在今晚属误判，不拦
       if (ws && ws > nowMs && ws - nowMs <= 6 * 3600 * 1000) continue;
     }
