@@ -78,6 +78,21 @@ ok(RC.shouldTry(ACC_B, codes.weeklyNew), "A 的 335 不影响 B 试同一码");
 RC.recordAttempt(ACC_A, codes.hourlyNew, "failed", "服务器拒绝请求（code=333 args=[]） / 码不存在 / 未生效");
 ok(RC.shouldTry(ACC_A, codes.hourlyNew), "333 未生效在过期前可重试");
 
+// 小时码 331 临时无效可重试（2026-12-22 官方 21 点码实测：先 331 后可用并延长）；
+// 长期码 331（渠道专属）与小时码 335 仍永久
+RC.recordAttempt(ACC_B, codes.hourlyNew, "failed", "服务器拒绝请求（code=331 args=[]） / 码无效或不属于本区服");
+ok(RC.shouldTry(ACC_B, codes.hourlyNew), "小时码 331 在过期前可重试");
+db.prepare("UPDATE game_redeem_attempts SET fail_count = 3 WHERE account_id = ? AND code = ?").run(ACC_B, codes.hourlyNew);
+ok(RC.shouldTry(ACC_B, codes.hourlyNew), "小时码 331 旧记录 fail_count 已拉满仍可重试");
+RC.recordAttempt(ACC_A, codes.longOld, "failed", "服务器拒绝请求（code=331 args=[]） / 码无效或不属于本区服");
+ok(!RC.shouldTry(ACC_A, codes.longOld), "长期码 331 永久失败不再重试");
+const hourly335 = `${TAG}小时335码`;
+RC.upsertCodes([{ code: hourly335, kind: "hourly", source: "worldchat", created_at: iso(nowMs) }]);
+RC.recordAttempt(ACC_B, hourly335, "failed", "服务器拒绝请求（code=335 args=[]） / 码已被使用或已过期");
+ok(!RC.shouldTry(ACC_B, hourly335), "小时码 335 永久失败不再重试");
+db.prepare("DELETE FROM game_redeem_attempts WHERE code = ?").run(hourly335);
+db.prepare("DELETE FROM game_redeem_codes WHERE code = ?").run(hourly335);
+
 // 视图含分类与过期统计
 const view = RC.listForAccount(ACC_A);
 const sharedRow = view.codes.find((c) => c.code === codes.shared);

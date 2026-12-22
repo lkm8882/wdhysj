@@ -351,10 +351,28 @@ const normStatus = (s) => {
   return null;
 };
 
-/** 失败是否永久（该账号不用再试）：331 码无效/不属于本区服、335 已被使用或已过期 */
-function isPermanentFail(attempt) {
+/** 小时码回 331 的重试上限（轮次约 15 分钟一轮，12 次约覆盖 3 小时） */
+const HOURLY_331_MAX_FAIL = 12;
+
+const is331 = (attempt) => /code[=:]?\s*331\b/.test(String(attempt?.message || ""));
+
+/**
+ * 失败是否永久（该账号不用再试）：335 已被使用或已过期恒永久；
+ * 331 码无效/不属于本区服对长期/周码永久（渠道专属码），但小时码例外——
+ * 2026-12-22 实测官方 21 点全渠道码临时无效回 331，源站随后标注「可用了、
+ * 延长至 23:59」，判永久会整晚漏兑。故小时码 331 在过期前持续重试（有上限）。
+ */
+function isPermanentFail(attempt, kind = null) {
   if (!attempt || attempt.status !== "failed") return false;
-  return /code[=:]?\s*(331|335)\b|已过期|已被使用/.test(String(attempt.message || ""));
+  if (/code[=:]?\s*335\b|已过期|已被使用/.test(String(attempt.message || ""))) return true;
+  return is331(attempt) && kind !== "hourly";
+}
+
+/** failed 记录现在还值不值得重试（永久失败不试；小时码 331 用更高上限） */
+function failRetryable(attempt, kind, maxFail = DEFAULT_MAX_FAIL) {
+  if (!attempt || attempt.status !== "failed" || isPermanentFail(attempt, kind)) return false;
+  const cap = kind === "hourly" && is331(attempt) ? Math.max(maxFail, HOURLY_331_MAX_FAIL) : maxFail;
+  return Number(attempt.fail_count || 0) < cap;
 }
 
 /** 某账号对某码现在还值不值得试（过期/成功/已领/永久失败/失败到上限都不试） */
@@ -364,7 +382,7 @@ function shouldTry(accountId, code, maxFail = DEFAULT_MAX_FAIL, atMs = now()) {
   const a = S.attemptOf.get(accountId, code);
   if (!a) return true;
   if (a.status === "success" || a.status === "already_used") return false;
-  if (a.status === "failed") return !isPermanentFail(a) && Number(a.fail_count || 0) < maxFail;
+  if (a.status === "failed") return failRetryable(a, row.kind, maxFail);
   return true;
 }
 
@@ -390,8 +408,7 @@ function listForAccount(accountId, atMs = now()) {
       attempt_message: a ? a.message : null,
       attempted_at: a ? new Date(a.attempted_at).toISOString() : null,
       fail_count: a ? Number(a.fail_count || 0) : 0,
-      will_retry: !expired && (!a
-        || (a.status === "failed" && !isPermanentFail(a) && Number(a.fail_count || 0) < DEFAULT_MAX_FAIL)),
+      will_retry: !expired && (!a || failRetryable(a, c.kind)),
     };
   });
   const summary = {
@@ -411,8 +428,9 @@ function listForAccount(accountId, atMs = now()) {
  * 某账号还值得尝试的码（新→旧）：
  *   过期（expires_at 已过）        → 不试
  *   success / already_used        → 永不再试
- *   failed 且 331/335 永久失败     → 不再试
- *   failed 且连续失败 < maxFail    → 试（333 未生效的码可能之后生效，过期后自动停）
+ *   failed 且永久失败（335；非小时码 331）→ 不再试
+ *   failed 且连续失败 < 上限       → 试（333 未生效、小时码 331 临时无效都可能
+ *                                   之后生效，过期后自动停；小时码 331 上限更高）
  *   从没试过                       → 试（仅未过期码，新账号不再逐个试历史过期码）
  */
 function unusedCodesForAccount(accountId, maxFail = DEFAULT_MAX_FAIL, atMs = now()) {
@@ -423,7 +441,7 @@ function unusedCodesForAccount(accountId, maxFail = DEFAULT_MAX_FAIL, atMs = now
       const a = att.get(c.code);
       if (!a) return true;
       if (a.status === "success" || a.status === "already_used") return false;
-      if (a.status === "failed") return !isPermanentFail(a) && Number(a.fail_count || 0) < maxFail;
+      if (a.status === "failed") return failRetryable(a, c.kind, maxFail);
       return true;
     })
     .map((c) => ({ code: c.code, kind: c.kind || "unknown", expires_at: c.expires_at }));
@@ -431,7 +449,8 @@ function unusedCodesForAccount(accountId, maxFail = DEFAULT_MAX_FAIL, atMs = now
 
 /**
  * 记录一次尝试。
- * failed 会累加 fail_count（到上限后不再重试）；331/335 永久失败直接拉满计数；
+ * failed 会累加 fail_count（到上限后不再重试）；永久失败直接拉满计数
+ * （小时码 331 非永久，只累加不拉满，见 isPermanentFail）；
  * success / already_used 把计数清零。
  */
 function recordAttempt(accountId, code, status, message) {
@@ -440,7 +459,8 @@ function recordAttempt(accountId, code, status, message) {
   if (prev && (prev.status === "success" || prev.status === "already_used") && status === "failed") return;
   const prevFail = Number(prev?.fail_count || 0);
   let failCount = status === "failed" ? prevFail + 1 : 0;
-  if (status === "failed" && isPermanentFail({ status, message })) {
+  const kind = S.codeByCode.get(code)?.kind || null;
+  if (status === "failed" && isPermanentFail({ status, message }, kind)) {
     failCount = Math.max(failCount, DEFAULT_MAX_FAIL);
   }
   S.upsertAttempt.run(accountId, code, status, String(message || "").slice(0, 300), now(), failCount);
