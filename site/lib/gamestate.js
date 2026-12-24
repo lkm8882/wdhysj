@@ -180,6 +180,10 @@ function activeActs(session, now = Date.now()) {
       tmpId: Number(tid),
       tmpType: Number(info["2"] || 0),
       name: String(t["1"] || ""),
+      desc: String(t["2"] || ""),
+      // 模板明细（任务/商店/宝箱/订单原始结构）供活动探测只读记录，
+      // 判断新活动商店是免费兑换还是付费购买；不参与任何请求构造。
+      tpl: { tasks: t["6"], shops: t["8"], boxes: t["9"], orders: t["15"] },
       status: Number(info["3"] || 0),
       bms, ems,
       taskCount: Array.isArray(t["6"]) ? t["6"].length : 0,

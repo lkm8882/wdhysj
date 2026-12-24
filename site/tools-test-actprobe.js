@@ -4,7 +4,7 @@ const assert = require("assert");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const { probe, diffActs, isKnown } = require("./lib/actprobe");
+const { probe, diffActs, isKnown, capDetail } = require("./lib/actprobe");
 
 const acts = [
   { batchId: 1, tmpType: 10, name: "莳花纪闻", ems: Date.now() + 86400000, taskCount: 5, boxCount: 2, shopCount: 0, orderCount: 0 },
@@ -36,5 +36,16 @@ probe(acts, (l) => logs.push(l), file);
 assert.ok(!logs.some((l) => l.includes("🆕")), "重复探测不重复报新");
 assert.ok(logs.some((l) => l.includes("⚠️ 未覆盖玩法")), "未覆盖玩法持续提示");
 fs.unlinkSync(file);
+
+// 未覆盖活动留 desc+模板明细（商店价格评估），已覆盖活动不留；超大明细截断
+const withDetail = diffActs([
+  { batchId: 9, tmpType: 6801, name: "二合活动跨服", ems: Date.now() + 86400000, taskCount: 1, boxCount: 4, shopCount: 1, orderCount: 0, desc: "合成玩法", tpl: { shops: [{ 0: 1, 1: 100 }] } },
+  { batchId: 10, tmpType: 10, name: "莳花纪闻", ems: Date.now() + 86400000, taskCount: 1, boxCount: 0, shopCount: 1, orderCount: 0, desc: "x", tpl: { shops: [1] } },
+], {});
+assert.strictEqual(withDetail.snapshot[0].desc, "合成玩法");
+assert.deepStrictEqual(withDetail.snapshot[0].detail, { shops: [{ 0: 1, 1: 100 }] });
+assert.strictEqual(withDetail.snapshot[1].detail, undefined, "已覆盖活动不留明细");
+assert.ok(capDetail({ shops: "x".repeat(5000) }).truncated.length === 4000, "超大明细截断");
+assert.strictEqual(capDetail(undefined), undefined);
 
 console.log("actprobe tests passed");

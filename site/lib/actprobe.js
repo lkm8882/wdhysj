@@ -31,20 +31,41 @@ function isKnown(a) {
   return KNOWN_KEYWORDS.some((k) => a.name && a.name.includes(k));
 }
 
+/** 模板明细截断记录：只读留档，判断商店价格/货币与玩法结构，超限只留前缀 */
+function capDetail(tpl) {
+  if (!tpl || typeof tpl !== "object") return undefined;
+  try {
+    const s = JSON.stringify(tpl);
+    if (!s || s === "{}") return undefined;
+    return s.length <= 4000 ? JSON.parse(s) : { truncated: s.slice(0, 4000) };
+  } catch { return undefined; }
+}
+
 /** 纯函数：比对历史记录，返回 {snapshot, fresh, uncovered} */
 function diffActs(acts, seen, now = Date.now()) {
-  const snapshot = acts.map((a) => ({
-    key: actKey(a),
-    name: a.name || "(未命名)",
-    batchId: a.batchId,
-    tmpType: a.tmpType,
-    endsAt: a.ems ? new Date(a.ems).toISOString() : null,
-    taskCount: a.taskCount || 0,
-    boxCount: a.boxCount || 0,
-    shopCount: a.shopCount || 0,
-    orderCount: a.orderCount || 0,
-    known: isKnown(a),
-  }));
+  const snapshot = acts.map((a) => {
+    const known = isKnown(a);
+    const entry = {
+      key: actKey(a),
+      name: a.name || "(未命名)",
+      batchId: a.batchId,
+      tmpType: a.tmpType,
+      endsAt: a.ems ? new Date(a.ems).toISOString() : null,
+      taskCount: a.taskCount || 0,
+      boxCount: a.boxCount || 0,
+      shopCount: a.shopCount || 0,
+      orderCount: a.orderCount || 0,
+      known,
+    };
+    // 未覆盖活动留描述+模板明细（价格/货币/奖励结构），供评估是否免费可做；
+    // 已有专属模块的活动不留，控制探测文件体积。
+    if (!known) {
+      if (a.desc) entry.desc = String(a.desc).slice(0, 500);
+      const detail = capDetail(a.tpl);
+      if (detail !== undefined) entry.detail = detail;
+    }
+    return entry;
+  });
   const fresh = snapshot.filter((s) => !seen[s.key]);
   const uncovered = snapshot.filter(
     (s) => !s.known && (s.shopCount > 0 || s.orderCount > 0),
@@ -94,4 +115,4 @@ function probe(acts, log, file = PROBE_FILE) {
   return { snapshot, fresh, uncovered };
 }
 
-module.exports = { probe, diffActs, isKnown, actKey, KNOWN_KEYWORDS, PROBE_FILE };
+module.exports = { probe, diffActs, isKnown, actKey, capDetail, KNOWN_KEYWORDS, PROBE_FILE };
