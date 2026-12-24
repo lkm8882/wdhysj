@@ -384,7 +384,7 @@ function fieldControl(card, f) {
   const paid = isPaidField(f) ? '<span class="badge badge-warn">付费/消耗 · 默认关</span>' : "";
   let ctrl;
   if (typeof v === "boolean" || (v === undefined && /^(enable|auto|is_|use_|open)/.test(f.path.split(".").pop()))) {
-    ctrl = `<div class="field-ctrl narrow"><span class="switch"><input type="checkbox" data-path="${esc(f.path)}" data-type="bool" ${v ? "checked" : ""}><span class="track"></span></span></div>`;
+    ctrl = `<div class="field-ctrl narrow"><label class="switch"><input type="checkbox" data-path="${esc(f.path)}" data-type="bool" ${isPaidField(f) ? 'data-paid="1"' : ""} ${v ? "checked" : ""}><span class="track"></span></label></div>`;
   } else if (Array.isArray(v) && f.options?.length) {
     ctrl = `<div class="field-ctrl"><div class="option-chips">${f.options.map((o) => `
       <button type="button" class="chip ${v.map(String).includes(String(o.value)) ? "active" : ""}"
@@ -457,7 +457,7 @@ function renderSettings() {
               ${card.desc ? `<div class="module-desc">${esc(card.desc)}</div>` : ""}
             </div>
             <button class="star-btn ${state.favorites.has(card.id) ? "active" : ""}" data-fav="${card.id}" data-stop title="收藏置顶" aria-label="收藏">${state.favorites.has(card.id) ? "★" : "☆"}</button>
-            ${sw ? `<span class="switch" data-stop><input type="checkbox" data-path="${esc(sw.path)}" data-type="bool" data-module-switch ${sw.on ? "checked" : ""}><span class="track"></span></span>` : ""}
+            ${sw ? `<label class="switch" data-stop><input type="checkbox" data-path="${esc(sw.path)}" data-type="bool" data-module-switch ${NEVER_ON_KEYS.includes(card.moduleKey) ? 'data-paid="1"' : ""} ${sw.on ? "checked" : ""}><span class="track"></span></label>` : ""}
             <svg class="chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg>
           </div>
           <div class="module-body">
@@ -512,6 +512,10 @@ function renderSettings() {
     const evt = input.dataset.type === "multi" ? "click" : "change";
     input.addEventListener(evt, () => {
       const path = input.dataset.path;
+      if (input.dataset.type === "bool" && input.checked && input.dataset.paid &&
+          !confirm("这是付费/消耗项，开启后可能消耗元宝/道具，确认开启？保存后下一轮生效。")) {
+        input.checked = false; return;
+      }
       if (input.dataset.type === "bool") setPath(state.config, path, input.checked);
       else if (input.dataset.type === "number") setPath(state.config, path, input.value === "" ? 0 : Number(input.value));
       else if (input.dataset.type === "array") setPath(state.config, path, input.value.split(/[,，\s]+/).filter(Boolean).map((x) => (Number.isFinite(Number(x)) ? Number(x) : x)));

@@ -175,7 +175,7 @@ html[data-theme="dark"] .btn-primary { color: #14220f; }
 }
 .chip.active { background: var(--green); border-color: var(--green); color: #fff; }
 html[data-theme="dark"] .chip.active { color: #14220f; }
-.switch { position: relative; display: inline-block; width: 48px; height: 28px; flex: none; }
+.switch { position: relative; display: inline-block; width: 48px; height: 28px; flex: none; cursor: pointer; }
 .switch input { opacity: 0; width: 0; height: 0; position: absolute; }
 .switch .track {
   position: absolute; inset: 0; border-radius: 999px; background: var(--line);
