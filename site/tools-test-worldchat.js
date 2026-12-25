@@ -72,4 +72,15 @@ const capped = WC.probeCandidates(ranked);
 assert.strictEqual(capped.length, 3);
 assert.strictEqual(capped[0].code, "冬雪初融梅影横窗");
 
+// 换花广告（2026-12-25 实跑）：重复刷也不入库，显式标注仍放行
+const ads = ["花展换四组流萤", "双倍换桃云木香花", "谁有流萤我换点", "每天有满满花灵摸"];
+ranked = WC.rankCandidates([...ads, ...ads, ...ads, ...ads], live);
+assert.strictEqual(WC.acceptedCandidates(ranked).length, 0, "换花广告重复刷不应入库");
+assert.strictEqual(WC.probeCandidates(ranked).length, 0, "换花广告不应探针");
+ranked = WC.rankCandidates(["兑换码：花展换四组流萤"], live);
+assert.ok(WC.acceptedCandidates(ranked).some((r) => r.code === "花展换四组流萤"), "显式标注仍放行");
+// 真码形态不受影响
+ranked = WC.rankCandidates(["一枝春信潜到篱门", "一枝春信潜到篱门", "一枝春信潜到篱门"], live);
+assert.strictEqual(WC.acceptedCandidates(ranked).length, 1);
+
 console.log("tools-test-worldchat: all passed");

@@ -120,9 +120,20 @@ return [...stat.values()].sort((a, b) =>
 Number(b.explicit) - Number(a.explicit) || b.count - a.count);
 }
 
-/** 从排名里挑可入库的：显式标注，或重复 >= MIN_REPEAT 次 */
+/**
+* 换花广告标记（2026-12-25 实跑）：「花展换四组流萤」「双倍换桃云木香花」
+* 这类交易广告会被多人重复刷，频次投票照样放行，入库后回 331 又按
+* 小时码规则重试 12 次空烧。已兑换成功的 46 个真码无一含这些词；
+* 显式「兑换码 XXX」仍放行，不怕真码撞词。
+*/
+const TRADE_MARKER_RE = /换|流萤|花展|双倍|每天|架子/;
+function isTradeAd(code) {
+return TRADE_MARKER_RE.test(String(code || ""));
+}
+
+/** 从排名里挑可入库的：显式标注，或重复 >= MIN_REPEAT 次且非换花广告 */
 function acceptedCandidates(ranked, { minRepeat = MIN_REPEAT, cap = 5 } = {}) {
-return (ranked || []).filter((r) => r.explicit || r.count >= minRepeat).slice(0, cap);
+return (ranked || []).filter((r) => r.explicit || (r.count >= minRepeat && !isTradeAd(r.code))).slice(0, cap);
 }
 
 /**
@@ -134,7 +145,8 @@ const CHAT_MARKER_RE = /我|你|他|她|谁|吗|呢|没|不|别|要|想|求|加|
 function isProbeCandidate(r) {
 return !!r && r.whole && !r.explicit
 && /^[\u4e00-\u9fa5]{8}$/.test(r.code)
-&& !CHAT_MARKER_RE.test(r.code);
+&& !CHAT_MARKER_RE.test(r.code)
+&& !isTradeAd(r.code);
 }
 function probeCandidates(ranked, { cap = 3 } = {}) {
 return (ranked || []).filter(isProbeCandidate)
@@ -332,7 +344,7 @@ s.lastAt = now;
 seen.set(r.code, s);
 // 探针层：直播时段整条 8 字非闲聊候选出现一次即试兑（见 isProbeCandidate）
 const probe = isLiveWindow(now) && isProbeCandidate(r);
-if (!s.done && (r.explicit || s.count >= MIN_REPEAT || probe)) { s.done = true; ready.push(r.code); }
+if (!s.done && (r.explicit || ((s.count >= MIN_REPEAT || probe) && !isTradeAd(r.code)))) { s.done = true; ready.push(r.code); }
 }
 if (seen.size > 500) { // 防无限增长：清掉过期项
 for (const [k, v] of seen) if (now - v.lastAt > 15 * 60 * 1000) seen.delete(k);
@@ -395,7 +407,7 @@ return true;
 module.exports = {
 ROOM_TYPES, MIN_REPEAT, beijingHour, isLiveWindow,
 extractCodesFromText, collectMessages, extractCodesFromPayload,
-rankCandidates, acceptedCandidates, isProbeCandidate, probeCandidates,
+rankCandidates, acceptedCandidates, isProbeCandidate, probeCandidates, isTradeAd,
 scanWorldChat, attachPushListener, redeemCodesNow, startLiveScanner,
 _state: state,
 };
