@@ -206,6 +206,12 @@ function findAct(session, ...keywords) {
     const hit = acts.find((a) => a.name.includes(kw));
     if (hit) return hit;
   }
+  // 名字对不上时再按描述兜底：如二合活动跨服批次名不带「田园」，
+  // 玩法名只出现在 desc（田园奇趣）里，只查名字会每轮误报未开放。
+  for (const kw of keywords) {
+    const hit = acts.find((a) => a.desc && a.desc.includes(kw));
+    if (hit) return hit;
+  }
   return null;
 }
 

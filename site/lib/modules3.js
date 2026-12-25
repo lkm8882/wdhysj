@@ -650,7 +650,7 @@ registerModule("actCelebrity", "荣誉殿", async ({ session, log, signal, opts 
 registerModule("actMerge2", "田园奇趣", async ({ session, log, signal, opts, cfg }) => {
   const conf = cfg?.activity?.tianyuanqiqi || {};
   log(`[田园] 合并=${conf.auto_merge !== false} 速度=${conf.game_speed || "-"} 领奖=${conf.auto_reward !== false} 任务驱动=${!!conf.task_driven} 体力收集=${conf.stamina_collect !== false}`);
-  await runActByName(session, log, signal, opts, ["田园", "奇趣", "奇奇"], async (act) => {
+  await runActByName(session, log, signal, opts, ["田园", "奇趣", "奇奇", "二合"], async (act) => {
     const bid = act.batchId;
     await step(session, log, "actMerge2.enter", { batchId: bid }, "[田园] 进入");
     if (conf.auto_reward !== false) {
