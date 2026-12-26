@@ -316,7 +316,7 @@ const CARD_GROUP = {
   "mod-zoo": "pet", "mod-friend-steal": "social", "mod-friend-accept": "social",
   "mod-flower-elves": "social", "mod-pearl": "daily",
 };
-const NEVER_ON_KEYS = ["shop_giftbag", "vip_shop", "guild_shop", "peddler", "shop_cultivate", "material_refining", "bag_use", "auto_makeup_sign"];
+const NEVER_ON_KEYS = ["vip_shop", "guild_shop", "peddler", "shop_cultivate", "material_refining", "bag_use"];
 function cardGroup(card) {
   if (CARD_GROUP[card.id]) return CARD_GROUP[card.id];
   if (card.category === "basic") return "daily";

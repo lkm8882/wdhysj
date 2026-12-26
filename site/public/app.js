@@ -347,13 +347,15 @@ function strategySummary() {
  * 只改 script_modules 开关 + 强制关闭付费/消耗项，走现有 config 保存接口，
  * 保存后回读校验。商店/续投/消耗材料类模块任何预设都不开；自动重连保持不变。 */
 const ALL_MODULE_KEYS = ["daily_task","weekly_task","road_grow","main_task","story_main","flower_bounty","mail","video_double","benefit_box","share_reward","first_craft_share","anti_fraud_qa","daily_sign","material_refining","bag_use","redeem_code","random_event","water_bucket","free_water","elf_secret","flower_secret","pearl","shop_giftbag","vip_shop","zoo","friend_accept","land","cultivate","friend_steal","flower_elves","flower_art","flower_market","resident_orders","satin_orders","decorate_orders","customer_orders","court_order","team_orders","peddler","guild_land","guild_build","guild_race","guild_share","guild_shop","guild_touch","guild_redpack","guild_forest","act_yule","act_huayang","act_cabinet","act_silk_flower","act_huajian","act_shihua","act_fengcang","act_qimiao","act_huaxiang","act_xianghui","act_hongbaoyu","act_yingxin","act_weizi","act_yaoqianshu","act_yuexiao","act_tianyuanqiqi","act_cyclic_vase","act_jycall","act_celebrity","act_space","album","shop_cultivate","auto_makeup_sign"];
-/* 任何预设都不开启：商店购买 / 续投 / 消耗材料 / 补签 */
-const PRESET_NEVER_ON = ["shop_giftbag", "vip_shop", "guild_shop", "peddler", "shop_cultivate", "material_refining", "bag_use", "auto_makeup_sign"];
+/* 任何预设都不开启：商店购买 / 续投 / 消耗材料（共 6 个，全自动开 64/70）
+ * auto_makeup_sign 已移出：实现只是活动签到+回归签到、无付费参数；
+ * shop_giftbag 已移出：shopGiftbag 只 giftAll+share8 免费领取、shopBuy 只 enter 刷新不购买。 */
+const PRESET_NEVER_ON = ["vip_shop", "guild_shop", "peddler", "shop_cultivate", "material_refining", "bag_use"];
 const PRESETS = {
   full: {
     label: "🌕 全自动",
     on: ALL_MODULE_KEYS.filter((k) => !PRESET_NEVER_ON.includes(k)),
-    desc: "开：日常、种植、订单、社交·公会、宠物、活动等常用模块（共 %N 个）。\n关：礼包/VIP/公会商店、云游商人续投、材料炼化、背包消耗、补签。\n所有付费/消耗开关（买雇佣书、买猫粮、加速卡、元宝加速/购买等）强制关闭，元宝花费上限清零。",
+    desc: "开：日常、种植、订单、社交·公会、宠物、活动等常用模块（共 %N 个）。\n关：VIP/公会商店、云游商人续投、材料炼化、背包消耗。\n所有付费/消耗开关（买雇佣书、买猫粮、加速卡、元宝加速/购买等）强制关闭，元宝花费上限清零。",
   },
   planting: {
     label: "🌱 只种花",
@@ -375,6 +377,8 @@ const PAID_BOOL_PATHS = [
   "guild.race_use_speed_card", "guild.land_auto_unlock", "guild.shop_auto_unlock",
   "team_order_config.buy_again", "peddler.auto_restart", "activity.huajian.auto_unlock_slot",
   "activity.shihua.auto_buy_gift", "activity.cyclic_vase.auto_buy_gift", "shop_buy.video_gift",
+  // 碎玉成瓶商店兑换、公会竞赛元宝/视频刷新、珍珠自动抽取（耗采摘券）：预设强制关
+  "activity.cyclic_vase.auto_shop_exchange", "guild.race_auto_refresh", "pearl.enable_auto_draw",
 ];
 /* 元宝花费数值上限：应用预设时清零 */
 const PAID_LIMIT_PATHS = [

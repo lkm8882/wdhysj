@@ -30,7 +30,7 @@ async function main() {
   dirty.zoo.auto_buy_food = true;
   dirty.guild.build_yuanbao_count = 5;
   const { config, changes } = applyPresetToConfig(dirty, "full");
-  check("预设 full 开启 62 个模块", PRESETS.full.on.length === 62, `got ${PRESETS.full.on.length}`);
+  check("预设 full 开启 64 个模块", PRESETS.full.on.length === 64, `got ${PRESETS.full.on.length}`);
   check("never-on 模块不开", PRESET_NEVER_ON.every((k) => !config.script_modules[k]));
   check("付费开关强制关", PAID_BOOL_PATHS.every((p) =>
     p.split(".").reduce((o, k) => o?.[k], config) !== true));

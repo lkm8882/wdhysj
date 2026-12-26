@@ -356,10 +356,36 @@ registerModule("freeWater", "免费水滴", async ({ session, log, opts, signal 
   }
 });
 
-registerModule("randomEvent", "随机事件", async ({ session, log, signal, opts }) => {
+// 块 129 = IRandomEventTot{randomEvent:0:IRandomEvent{uid:0,eventMap:1:{[eventId]:IRandomEventInfo
+// {eventId:0,posIdx:1,dialogId:2}},lraTime:2}}。旧实现 findNumericIds(enter,1000) 在根全数字键
+// （块号 129 等，均 <1000）处就停、根本到不了 eventMap，恒报 0 个；须锁定 129.0.1 取行 eventId。
+registerModule("randomEvent", "随机事件", async ({ session, log, signal, opts, account }) => {
   const enter = await session.send("randomEvent.enter", {});
-  const ids = findNumericIds(enter, 1000);
+  // enter 回包带 129 段就以它为准（哪怕 eventMap 为空）；没带才用登录态
+  const fromEnter = enter?.["129"]?.["0"]?.["1"];
+  const eventMap = (fromEnter && typeof fromEnter === "object")
+    ? fromEnter
+    : session.loginData?.["129"]?.["0"]?.["1"];
+  const ids = (eventMap && typeof eventMap === "object" && !Array.isArray(eventMap))
+    ? [...new Set(Object.entries(eventMap)
+      .map(([k, row]) => Number(row && typeof row === "object" ? (row["0"] ?? k) : k))
+      .filter((n) => Number.isFinite(n) && n > 0))]
+    : [];
   log(`[randomEvent] 事件 ${ids.length} 个`);
+  if (!ids.length && (!eventMap || typeof eventMap !== "object" || Object.keys(eventMap).length)) {
+    // 解析不到（无 eventMap，或有行但取不到 eventId）：打一行结构键名便于定位，
+    // 只打键名不打值（脱敏），且一天一次不刷屏
+    const rs = require("./runstate");
+    const diagKey = `randomEventDiag:${account?.id || ""}`;
+    if (!rs.isToday(diagKey)) {
+      rs.markToday(diagKey);
+      const keysOf = (o) => (o && typeof o === "object" ? Object.keys(o).join(",") : "-");
+      log(`[randomEvent] 未解析到事件，结构键名 enter:[${keysOf(enter)}] 129:[${keysOf(enter?.["129"])}]`
+        + ` 129.0:[${keysOf(enter?.["129"]?.["0"])}] eventMap:[${keysOf(eventMap)}]`
+        + ` 登录态129.0:[${keysOf(session.loginData?.["129"]?.["0"])}]`);
+    }
+    return;
+  }
   for (const id of ids) {
     if (signal?.aborted) return;
     try {

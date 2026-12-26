@@ -46,7 +46,7 @@ const MODULE_THROTTLE_MS = {
   actHuajian: 60 * 60 * 1000,
   actCyclicVase: 60 * 60 * 1000,
   actSilkFlower: 60 * 60 * 1000,
-  actMerge: 60 * 60 * 1000,
+  actMerge2: 60 * 60 * 1000,
   actYule: 60 * 60 * 1000,
   teamOrders: 60 * 60 * 1000,
   guildFlowerShow: 12 * 60 * 60 * 1000,

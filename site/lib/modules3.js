@@ -25,6 +25,13 @@ function rethrowControlError(error) {
     || ["GS_RATE_LIMIT", "GATEWAY_ABORTED", "ABORTED"].includes(error?.code)) throw error;
 }
 
+/** 分享块 31.0[shareId] 今日已领次数：recvCnt=字段3、uTime=字段6（非今日按 0 计，UTC+8 日切）。 */
+function shareRecvCnt(session, shareId) {
+  const st = gs.block(session, 31)?.["0"]?.[String(shareId)] || {};
+  const todayStart = Math.floor((Date.now() + 8 * 3600000) / 86400000) * 86400000 - 8 * 3600000;
+  return Number(st["6"] ?? 0) >= todayStart ? Number(st["3"] ?? 0) : 0;
+}
+
 // Decoded client cfg35 snapshot: c_flowerArt [itemId, vaseId, flowerIds, base sale price].
 const FLOWER_ART_ROWS = [
   [300101,3001,[23001,23002,23003],131],[300102,3001,[23001,23002,23007],143],[300103,3001,[23001,23005,23003],138],[300104,3001,[23001,23005,23007],150],
@@ -474,32 +481,47 @@ const FLOWER_ART_RECIPES = FLOWER_ART_ROWS.map(([itemId,vaseId,flowerIds,salePri
  *   act.recvTLAward{batchId,taskId}       领时间轴奖励
  * 服务端对不可领的返回 code 259（参数/状态错误），连续失败即视为该活动没有可领项。
  */
-async function collectActRewards(session, log, opts, act, maxTry = 12) {
+async function collectActRewards(session, log, opts, act, maxTry = 60) {
   const bid = act.batchId;
   let got = 0;
-  let fails = 0;
 
-  // 任务进度表里的 taskId 就是可尝试的 id 集合
+  // 遍历全部任务组 rcds（每组 idx 不同，不能只用 rcds[0].idx 试所有 taskId）；
+  // taskId 先按本组 recvMap 已领筛选（recvMap[taskId] 为真即已领）再试。
   const rcds = gs.actTaskRcds(session, bid);
-  const taskIds = new Set();
+  const tries = []; // {idx, taskId}
+  const seenTry = new Set();
   for (const r of rcds) {
-    for (const k of Object.keys(r.progress || {})) taskIds.add(Number(k));
-    for (const k of Object.keys(r.recv || {})) taskIds.add(Number(k));
+    const ids = new Set();
+    for (const k of Object.keys(r.progress || {})) ids.add(Number(k));
+    for (const k of Object.keys(r.recv || {})) ids.add(Number(k));
+    for (const taskId of [...ids].sort((a, b) => a - b)) {
+      if (!Number.isFinite(taskId) || taskId <= 0) continue;
+      if (r.recv && r.recv[String(taskId)]) continue; // 已领，不再试
+      const key = `${r.idx}|${taskId}`;
+      if (seenTry.has(key)) continue;
+      seenTry.add(key);
+      tries.push({ idx: r.idx, taskId });
+    }
   }
   // 没有进度记录时按 1..N 兜底试
-  if (!taskIds.size) for (let i = 1; i <= 6; i++) taskIds.add(i);
+  if (!tries.length && !rcds.length) for (let i = 1; i <= 6; i++) tries.push({ idx: 0, taskId: i });
 
-  const idx = rcds.length ? rcds[0].idx : 0;
-  for (const taskId of [...taskIds].filter((n) => Number.isFinite(n) && n > 0).slice(0, maxTry)) {
+  let tried = 0;
+  let fails = 0;
+  let failIdx = null;
+  for (const { idx, taskId } of tries) {
+    if (tried >= maxTry) break;
+    if (idx !== failIdx) { failIdx = idx; fails = 0; } // 换任务组重新计连续失败
+    if (fails >= 3) continue; // 本组连续 3 次无可领，跳到下一组（不截断整活动）
+    tried++;
     try {
       const v = await session.send("act.recv", { batchId: bid, taskIdx: idx, taskId }, 8000);
       if (v && Object.keys(v).length) { got++; fails = 0; }
-      else { fails++; }
+      else fails++;
     } catch (e) {
       rethrowControlError(e);
       fails++;
     }
-    if (fails >= 3) break;
     await sleep(Math.min(stepDelay(opts), 600));
   }
 
@@ -512,13 +534,14 @@ async function collectActRewards(session, log, opts, act, maxTry = 12) {
     await sleep(Math.min(stepDelay(opts), 500));
   }
 
-  // 时间轴奖励：空响应同样视为无可领，立即停（旧实现空响应继续试满 8 次）
-  for (let taskId = 1; taskId <= 8; taskId++) {
+  // 时间轴奖励：档位可能跳空（前档未开、后档可领），试满 1..12，连续 3 空才停
+  let tlEmpty = 0;
+  for (let taskId = 1; taskId <= 12 && tlEmpty < 3; taskId++) {
     try {
       const v = await session.send("act.recvTLAward", { batchId: bid, taskId }, 8000);
-      if (v && Object.keys(v).length) got++;
-      else break;
-    } catch (e) { rethrowControlError(e); break; }
+      if (v && Object.keys(v).length) { got++; tlEmpty = 0; }
+      else tlEmpty++;
+    } catch (e) { rethrowControlError(e); tlEmpty++; }
     await sleep(Math.min(stepDelay(opts), 400));
   }
 
@@ -527,7 +550,7 @@ async function collectActRewards(session, log, opts, act, maxTry = 12) {
 }
 
 /** 活动通用模块：遍历所有进行中活动领奖（配置里没单独实现的那些活动由它兜底） */
-registerModule("actGeneric", "活动通用领取", async ({ session, log, signal, opts, cfg }) => {
+registerModule("actGeneric", "活动通用领取", async ({ session, log, signal, opts, cfg, account }) => {
   const conf = cfg?.activity || {};
   let acts = gs.activeActs(session);
   if (!acts.length) { log("[活动] 无进行中活动"); return; }
@@ -550,13 +573,16 @@ registerModule("actGeneric", "活动通用领取", async ({ session, log, signal
   const rs = require("./runstate");
   for (const a of acts) {
     if (signal?.aborted) return;
-    // 无任务进度记录且无宝箱的活动（多为付费商店/礼包/抽奖）没有免费
-    // 可领项，旧实现仍逐个试 recv 1..6 + 时间轴 1..8，单轮平均 102 秒。
-    if (!gs.actTaskRcds(session, a.batchId).length && !a.boxCount) continue;
-    // 上次确认无可领的活动 45 分钟内不再全套试探（进度变化后自动过期重查）
-    const cacheKey = `actEmpty:${a.batchId}`;
+    // 上次确认无可领的活动 45 分钟内不再全套试探（进度变化后自动过期重查）；
+    // 缓存 key 带账号标识，避免双账号互相误判对方已查过。
+    const cacheKey = `actEmpty:${account?.id || gs.myGameUid(session) || ""}:${a.batchId}`;
     if (rs.throttled(cacheKey, 45 * 60 * 1000)) continue;
+    // 无任务进度记录且无宝箱的活动（多为付费商店/礼包/抽奖）多半没有免费可领项，
+    // 但记录可能只是还没下发：先 refreshTask 一次再判定，刷新后仍无记录才跳过并记空缓存
+    //（旧实现直接跳过会漏领；无条件全套试探单轮平均 102 秒，故仍靠空缓存限频）。
+    const noRcds = () => !gs.actTaskRcds(session, a.batchId).length && !a.boxCount;
     try { await session.send("act.refreshTask", { batchId: a.batchId }, 8000); } catch (e) { rethrowControlError(e); /* 无任务的活动 */ }
+    if (noRcds()) { rs.mark(cacheKey); continue; }
     const got = await collectActRewards(session, log, opts, a);
     total += got;
     if (!got) rs.mark(cacheKey);
@@ -1120,12 +1146,18 @@ registerModule("cultivate", "鲜花培育", async ({ session, log, signal, opts,
     }
   }
 
-  // 7) 视频加速（video_speed）：客户端 usr.share{shareId:2}，clearCulCd 是付费清CD不用
+  // 7) 视频加速（video_speed）：客户端 usr.share{shareId:2}，clearCulCd 是付费清CD不用。
+  //    全部 status=1 培育中花逐个发（每轮上限 10），某株无进展/被拒只跳过该株、不中断其余。
   if (conf.video_speed) {
-    const growing = list.find((r) => r.status === 1 && r.culTime > now);
-    if (growing) {
-      await step(session, log, "usr.share", { shareId: 2, ext: { opType: 1, id: growing.flowerId } }, `[培育] 视频加速 ${flowers.name(growing.flowerId)}`);
+    const growing = list.filter((r) => r.status === 1 && r.culTime > now).slice(0, 10);
+    let sped = 0;
+    for (const r of growing) {
+      if (signal?.aborted) return;
+      const v = await step(session, log, "usr.share", { shareId: 2, ext: { opType: 1, id: r.flowerId } }, `[培育] 视频加速 ${flowers.name(r.flowerId)}`);
+      if (v && Object.keys(v).length) sped++;
+      await sleep(Math.min(stepDelay(opts), 800));
     }
+    if (growing.length) log(`[培育] 视频加速 ${sped}/${growing.length} 株有进展`);
   }
 });
 
@@ -2587,15 +2619,18 @@ registerModule("flowerArt", "花艺", async ({ session, log, signal, opts, cfg }
       .filter((r) => r.stock.every((n) => n > 0));
     if (conf.sort_strategy === "stock") candidates.sort((a, b) => Math.min(...b.stock) - Math.min(...a.stock) || a.itemId - b.itemId);
     else candidates.sort((a, b) => b.salePrice - a.salePrice || a.itemId - b.itemId);
+    let makeTries = 0;
     for (const recipe of candidates) {
-      if (signal?.aborted || needed <= 0) break;
+      if (signal?.aborted || needed <= 0 || makeTries >= 10) break;
       const materials = new Map();
       for (const id of recipe.flowerIds) materials.set(id, (materials.get(id) || 0) + 1);
       const count = Math.min(needed, ...[...materials].map(([id, n]) => Math.floor(Number(bag[String(id)] || 0) / n)));
       if (count < 1) continue;
+      makeTries++;
       const v = await step(session, log, "flowerArt.makeFlowerArt",
         { vaseId: recipe.vaseId, flowersIds: recipe.flowerIds, num: count }, `[花艺] 制作 ${recipe.label} ×${count}`);
-      if (!v || !Object.keys(v).length) break;
+      // 首选配方花瓶未获得等单配方失败不终止整轮：换下一个配方继续试（上限 10 个）
+      if (!v || !Object.keys(v).length) { await sleep(stepDelay(opts)); continue; }
       needed -= count;
       expectedArt.set(recipe.itemId, Number(expectedArt.get(recipe.itemId) ?? initialArtBag[String(recipe.itemId)] ?? 0) + count);
       for (const [id, n] of materials) bag[String(id)] = Math.max(0, Number(bag[String(id)] || 0) - count * n);
@@ -2700,6 +2735,7 @@ registerModule("waterDropsFull", "水滴", async ({ session, log, signal, opts, 
     } else {
       await step(session, log, "waterwheel.enter", {}, "[水滴] 水车看板");
       const fast = fallbackDue || mode === "fast" || mode === "threshold";
+      let share9Floor = 0; // 本轮 share9 成功次数下限，防块31未及时合并时超发
       const last = waterBucketLastRecv.get(session) || 0;
       const canReceive = fast || Date.now() - last >= 30000;
       for (let i = 0; canReceive && i < (fast ? 100 : 1); i++) {
@@ -2707,12 +2743,23 @@ registerModule("waterDropsFull", "水滴", async ({ session, log, signal, opts, 
         if (mode === "threshold" && thresholdReached() && !fallbackDue) break;
         const previousCount = Number(gs.block(session, 114)?.["1"] || 0);
         const previousWater = gs.bagCount(session, 7);
-        // advList 广告档：普通领须先 skip 再 recv（客户端逻辑）
+        // advList 广告档：share9 今日 recvCnt<6 时先发视频档（每档 +30 水），
+        // 成功/有段则不 skip、直接普通领；满 6 次（或 share9 被拒）才 skip 跳过广告档。
         const advList = (gs.block(session, 114)?.["2"] || []).map(Number);
         const bucketCount = Number(gs.block(session, 114)?.["1"] || 0);
         if (advList.includes(bucketCount + 1)) {
-          await step(session, log, "waterwheel.skip", {}, "[水滴] 跳过广告档");
-          await sleep(stepDelay(opts));
+          const cnt9 = Math.max(shareRecvCnt(session, 9), share9Floor);
+          let shared = null;
+          if (cnt9 < 6) {
+            shared = await step(session, log, "usr.share", { shareId: 9, ext: { opType: 1 } },
+              `[水滴] 水桶视频档 share9（今日 ${cnt9}/6）`);
+            if (shared && Object.keys(shared).length) share9Floor = cnt9 + 1;
+            await sleep(stepDelay(opts));
+          }
+          if (!shared || !Object.keys(shared).length) {
+            await step(session, log, "waterwheel.skip", {}, "[水滴] 跳过广告档");
+            await sleep(stepDelay(opts));
+          }
         }
         try {
           const v = await session.send("waterwheel.recv", {}, 8000);
@@ -2744,13 +2791,24 @@ registerModule("waterDropsFull", "水滴", async ({ session, log, signal, opts, 
       return;
     }
     {
+      let share13Floor = 0; // 本轮 share13 成功次数下限，防块31未及时合并时超发
       for (const idx of [0, 1]) {
         if (signal?.aborted) return;
         if (received.has(idx)) continue;
         const [from, until] = FREE_WATER_PERIODS[idx];
         const current = new Date();
         const minute = current.getHours() * 60 + current.getMinutes();
-        if (minute < from * 60 || minute >= until * 60) continue;
+        if (minute < from * 60 || minute >= until * 60) {
+          // 时窗外错过补领：share13 今日 recvCnt<3 时发补领（id=档位下标）
+          const cnt13 = Math.max(shareRecvCnt(session, 13), share13Floor);
+          if (cnt13 < 3 && !(threshold > 0 && gs.bagCount(session, 7) >= threshold)) {
+            const v = await step(session, log, "usr.share", { shareId: 13, ext: { opType: 1, id: idx } },
+              `[水滴] 限时档 ${idx} 错过补领 share13（今日 ${cnt13}/3）`);
+            if (v && Object.keys(v).length) share13Floor = cnt13 + 1;
+            await sleep(stepDelay(opts));
+          }
+          continue;
+        }
         if (threshold > 0 && gs.bagCount(session, 7) >= threshold) break;
         try {
           const v = await session.send("freeWater.recv", { idx }, 8000);
@@ -2829,27 +2887,42 @@ registerModule("bagUse", "背包使用", async ({ session, log, signal, opts, cf
   }
 });
 
-// 花艺首做（first_craft_share）：首次制作花艺的分享奖励
-// collectRwd.recvArtCreateRwd{flowerArtId} 是「制作达成奖励」，首做走同一个入口
+// 花艺首做（first_craft_share）：两张表分开判——
+//   首制经验 collectRwd.recvArtCreateRwd{flowerArtId}：已领表是块103 artCreateRwdList
+//     （103.0[13].7，与 collectFlowerArtRewards 同一读法），待领 = makeList − artCreateRwdList；
+//   分享奖 usr.share{shareId:6,ext:{opType:2,id:花艺ID}}：已领表是 sRecvList（块106.0.3），
+//     待领 = makeList（块106.0.2）− sRecvList。
+// 旧实现拿 sRecvList 判首制经验，两表混用会漏领/误试。
 registerModule("firstCraftShare", "花艺首做", async ({ session, log, signal, opts, cfg }) => {
   const targets = Array.isArray(cfg?.first_craft_share) ? cfg.first_craft_share : [];
-  const conf = {};
   const art = gs.block(session, 106)?.["0"] || {};
   const makeList = Array.isArray(art["2"]) ? art["2"] : [];
-  const recvList = Array.isArray(art["3"]) ? art["3"] : [];
+  const sRecvList = Array.isArray(art["3"]) ? art["3"] : [];
+  const artCreateRwdList = gs.block(session, 103)?.["0"]?.["13"]?.["7"];
+  if (!Array.isArray(artCreateRwdList)) {
+    // 字段缺失可能是从未领过（空表）也可能是结构变化：保守按空表试领（被拒只记日志），并留痕
+    log("[首做] 块103 artCreateRwdList（103.0.13.7）非数组，按空表处理首制经验待领判断");
+  }
 
-  // makeList/sRecvList 是花艺ID数组（数字或 {0:id} 两种形态都兼容）
+  // makeList/sRecvList/artCreateRwdList 是花艺ID数组（数字或 {0:id} 两种形态都兼容）
   const idOf = (x) => Number(typeof x === "object" && x ? x["0"] : x) || 0;
-  const ids = makeList.map(idOf).filter(Boolean);
-  const done = new Set(recvList.map(idOf).filter(Boolean));
-  const pending = ids.filter((id) => !done.has(id));
-  for (const flowerArtId of pending.slice(0, 20)) {
+  const ids = [...new Set(makeList.map(idOf).filter(Boolean))];
+  const expDone = new Set((Array.isArray(artCreateRwdList) ? artCreateRwdList : []).map(idOf).filter(Boolean));
+  const shareDone = new Set(sRecvList.map(idOf).filter(Boolean));
+  const expPending = ids.filter((id) => !expDone.has(id));
+  const sharePending = ids.filter((id) => !shareDone.has(id));
+
+  for (const flowerArtId of expPending.slice(0, 20)) {
     if (signal?.aborted) return;
-    if (done.has(flowerArtId)) continue;
-    await step(session, log, "collectRwd.recvArtCreateRwd", { flowerArtId }, `[首做] 领奖 ${flowerArtId}`);
+    await step(session, log, "collectRwd.recvArtCreateRwd", { flowerArtId }, `[首做] 首制经验 ${flowerArtId}`);
     await sleep(stepDelay(opts));
   }
-  log(`[首做] 已制作 ${ids.length} 件，已领 ${done.size}，待领 ${pending.length}（目标 ${targets.join("/") || "全部"}）`);
+  for (const flowerArtId of sharePending.slice(0, 10)) {
+    if (signal?.aborted) return;
+    await step(session, log, "usr.share", { shareId: 6, ext: { opType: 2, id: flowerArtId } }, `[首做] 分享奖 ${flowerArtId}`);
+    await sleep(stepDelay(opts));
+  }
+  log(`[首做] 已制作 ${ids.length} 件，首制经验待领 ${expPending.length}，分享奖待领 ${sharePending.length}（目标 ${targets.join("/") || "全部"}）`);
 });
 
 /* ================================================================
@@ -3155,20 +3228,26 @@ registerModule("guildBuild", "公会建设", async ({ session, log, signal, opts
   const dmdCnt = Math.max(0, Number(conf.build_yuanbao_count ?? 0));
   await step(session, log, "fmlBld.enterFmlBld", { point: [25, 0] }, "[建设] 看板");
 
-  // 视频建设客户端走 usr.share{shareId:14,ext:{opType:1,id:1}}；金币 id2/元宝 id3 走 fml.bld
-  // code=383 实测为当日建设配额用完（视频+金币共享），当日不再重试
+  // 视频建设客户端走 usr.share{shareId:14,ext:{opType:1,id:1}}；金币 id2/元宝 id3 走 fml.bld。
+  // 视频（type1）与金币（type2）配额分开：视频失败只记视频配额，绝不标记金币配额
+  //（旧实现共用 quotaKey，视频一失败金币整天不建）；金币只受自身配额/次数控制。
   const rs = require("./runstate");
-  const quotaKey = `guildBuildQuota:${account?.id || ""}`;
-  if (rs.isToday(quotaKey)) { log("[建设] 今日配额已用完，明日再建"); return; }
+  const goldQuotaKey = `guildBuildGoldQuota:${account?.id || ""}`;
+  const videoQuotaKey = `guildBuildVideoQuota:${account?.id || ""}`;
   if (conf.build_video) {
-    const v = await step(session, log, "usr.share", { shareId: 14, ext: { opType: 1, id: 1 } }, "[建设] 视频建设");
-    if (v && Object.keys(v).length) await sleep(stepDelay(opts));
-    else rs.markToday(quotaKey);
+    if (shareRecvCnt(session, 14) >= 1) log("[建设] 视频建设今日已领（share14 recvCnt≥1），不重复发");
+    else if (rs.isToday(videoQuotaKey)) log("[建设] 视频建设今日已确认无配额，明日再试");
+    else {
+      const v = await step(session, log, "usr.share", { shareId: 14, ext: { opType: 1, id: 1 } }, "[建设] 视频建设");
+      if (v && Object.keys(v).length) await sleep(stepDelay(opts));
+      else rs.markToday(videoQuotaKey);
+    }
   }
-  for (let i = 0; !rs.isToday(quotaKey) && i < goldCnt; i++) {
+  if (rs.isToday(goldQuotaKey)) log("[建设] 金币建设今日配额已用完，明日再建");
+  for (let i = 0; !rs.isToday(goldQuotaKey) && i < goldCnt; i++) {
     if (signal?.aborted) return;
     const v = await step(session, log, "fml.bld", { id: 2 }, `[建设] 金币 ${i + 1}/${goldCnt}`);
-    if (!v || !Object.keys(v).length) { rs.markToday(quotaKey); break; }
+    if (!v || !Object.keys(v).length) { rs.markToday(goldQuotaKey); break; }
     await sleep(stepDelay(opts));
   }
   for (let i = 0; i < dmdCnt; i++) {
@@ -3180,7 +3259,7 @@ registerModule("guildBuild", "公会建设", async ({ session, log, signal, opts
 });
 
 // 公会分享：分享 / 收取 / 领奖 / 解锁位
-registerModule("guildShare", "公会分享", async ({ session, log, signal, opts, cfg }) => {
+registerModule("guildShare", "公会分享", async ({ session, log, signal, opts, cfg, account }) => {
   const conf = cfg?.guild || {};
   const dstUid = Number(conf.share_dst_uid ?? 0);
   const share = gs.block(session, 25)?.["107"] || {};
@@ -3225,7 +3304,40 @@ registerModule("guildShare", "公会分享", async ({ session, log, signal, opts
     let dsts = targets.length ? targets : [dstUid].filter(Boolean);
     if (!dsts.length) {
       const list = await step(session, log, "fmlFlowerShare.getFmlOtherShareList", {}, "[分享] 成员分享列表");
-      dsts = [...new Set(oputil.idsFromObjects(list, "uid").map(Number).filter((u) => u > 1e10))].slice(0, 10);
+      // 回包是 DS 数字键结构（无 "uid" 字段名，idsFromObjects 恒空）：成员 uid 或在
+      // map 的键上（{[uid]:IFmlFlowerShare}），或在对象字段0（IFmlFlowerShare{uid:0,slotMap:1}）。
+      const me = gs.myGameUid(session);
+      const found = [];
+      const walkShare = (o, d) => {
+        if (!o || typeof o !== "object" || d > 6) return;
+        if (Array.isArray(o)) { for (const x of o) walkShare(x, d + 1); return; }
+        for (const [k, v] of Object.entries(o)) {
+          const kn = Number(k);
+          if (kn > 1e10 && v && typeof v === "object") found.push(kn);
+          if (v && typeof v === "object" && !Array.isArray(v)) {
+            const uid0 = Number(v["0"] ?? 0);
+            if (uid0 > 1e10 && v["1"] && typeof v["1"] === "object") found.push(uid0);
+          }
+          walkShare(v, d + 1);
+        }
+      };
+      walkShare(list, 0);
+      // 兜底：相邻模块的 DS 大数 uid 提取（friendAccept/bestie 同款）
+      if (!found.length) found.push(...gs.pickUids(list));
+      dsts = [...new Set(found.map(Number).filter((u) => u > 1e10 && u !== me))].slice(0, 10);
+      if (!dsts.length && list && Object.keys(list).length) {
+        const rs = require("./runstate");
+        const keyLogKey = `guildShareListKeys:${account?.id || ""}`;
+        if (!rs.throttled(keyLogKey, 60 * 60 * 1000)) {
+          rs.mark(keyLogKey);
+          const maskKey = (k) => (Number(k) > 1e10 ? "<uid>" : k);
+          const shape = Object.entries(list).slice(0, 8).map(([k, v]) =>
+            `${maskKey(k)}:${Array.isArray(v) ? `arr${v.length}`
+              : v && typeof v === "object" ? `{${Object.keys(v).slice(0, 8).map(maskKey).join(",")}}`
+              : typeof v}`).join(" ");
+          log(`[分享] 成员列表未提取到 uid，回包结构 ${shape}（1 小时内只记一次）`);
+        }
+      }
     }
     for (const dst of dsts) {
       if (signal?.aborted) return;

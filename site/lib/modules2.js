@@ -41,6 +41,18 @@ function isItemShort(e, iid) {
   return Number(d && d.code) === 301 && Number(d && d.param && d.param.iid) === iid;
 }
 
+/** 分享状态块 31.0[shareId]：recvCnt=3、recvTime=4、uTime=6。
+ *  日切按中国时区零点：uTime 不是今天则今日已领次数按 0 计
+ *  （与珍珠 share10、双倍金币 share11 同一判断）。 */
+function shareState(session, shareId) {
+  return session?.loginData?.["31"]?.["0"]?.[String(shareId)] || {};
+}
+function shareRecvCnt(session, shareId) {
+  const s = shareState(session, shareId);
+  const today = Math.floor((Date.now() + 8 * 3600000) / 86400000) * 86400000 - 8 * 3600000;
+  return Number(s["6"] ?? 0) >= today ? Number(s["3"] ?? 0) : 0;
+}
+
 /* ---------------------------------------------------------------- 订单系 */
 
 // 宫廷特供：enter 看板 → finishOrder 交单 → 没单刷新
@@ -290,6 +302,8 @@ registerModule("storyMain", "主线剧情", async ({ session, log, signal, opts,
 /* ---------------------------------------------------------------- 福利系 */
 
 // 福利宝箱：块116.0 的 drawCnt=1、resetCntTime=2；c_benefitBox.$boxMax=8、$boxCd=3600秒。
+// 免费次数抽完/无次数时另有分享抽：usr.share{shareId:12,ext:{opType:2}}，每天 1 次，
+// 今日已领看分享块 31.0[12] 的 recvCnt（日切判断见 shareRecvCnt）。
 registerModule("benefitBox", "福利宝箱", async ({ session, log, signal, opts }) => {
   if (signal?.aborted) return;
   const entered = await step(session, log, "benefitBox.enterBox", { point: [9, 0] }, "[benefitBox] 看板");
@@ -302,13 +316,23 @@ registerModule("benefitBox", "福利宝箱", async ({ session, log, signal, opts
   if (!available) {
     const wait = reset > 0 ? Math.max(0, Math.ceil((reset + 3600000 - now) / 60000)) : null;
     log(`[benefitBox] 当前无免费次数${wait === null ? "，等待次数恢复" : `，约 ${wait} 分钟后恢复`}`);
-    return;
   }
   for (let i = 0; i < available; i++) {
     if (signal?.aborted) return;
     const v = await step(session, log, "benefitBox.draw", {}, "[benefitBox] 抽奖");
     if (!v || !Object.keys(v).length) break;
     await sleep(stepDelay(opts));
+  }
+  // 分享抽（每天 1 次）：无免费次数时也不能提前 return 漏掉它
+  if (signal?.aborted) return;
+  if (shareRecvCnt(session, 12) >= 1) {
+    if (!available) log("[benefitBox] 今日分享抽已用");
+    return;
+  }
+  const shared = await step(session, log, "usr.share", { shareId: 12, ext: { opType: 2 } }, "[benefitBox] 分享抽");
+  if (shared && Object.keys(shared).length && !signal?.aborted) {
+    await sleep(stepDelay(opts));
+    await step(session, log, "benefitBox.draw", {}, "[benefitBox] 分享后抽奖");
   }
 });
 
@@ -377,13 +401,33 @@ registerModule("dailySign", "每日签到", async ({ session, log, signal, opts 
 });
 
 // 分享奖励：客户端 UT.share 完成后仅调用 usr.share{shareId,ext}。
-// shareId 默认 1（每日分享任务），可在配置 share_reward.share_id 覆盖
+// 默认 shareId=1 是培育分享，必须带 ext:{opType:2,id:培育花id}，裸发 {shareId:1,ext:{}} 参数错。
+// 培育状态块 101.0 = {[flowerId]:ICultivate{flowerId:1,status:4}}，status=1 为培育中；
+// 逐朵发、每轮上限 5 朵，靠状态判断（分享成功后该花状态由服务端更新）。
+// 配置 share_reward.share_id（或 ext.id）显式覆盖时走旧逻辑，但 ext 补默认 opType:2。
 registerModule("shareReward", "分享奖励", async ({ session, log, signal, opts, cfg }) => {
   if (signal?.aborted) return;
-  const shareId = Number(cfg?.share_reward?.share_id ?? 1);
-  const ext = cfg?.share_reward?.ext ?? {};
-  await step(session, log, "usr.share", { shareId, ext }, `[shareReward] 分享 ${shareId}`);
-  await sleep(stepDelay(opts));
+  const conf = cfg?.share_reward || {};
+  if (conf.share_id != null || conf.ext?.id != null) {
+    const shareId = Number(conf.share_id ?? 1);
+    const ext = { opType: 2, ...(conf.ext || {}) };
+    await step(session, log, "usr.share", { shareId, ext }, `[shareReward] 分享 ${shareId}`);
+    await sleep(stepDelay(opts));
+    return;
+  }
+  const map = session.loginData?.["101"]?.["0"] || {};
+  const flowerIds = [...new Set(Object.entries(map)
+    .filter(([, v]) => v && typeof v === "object" && Number(v["4"] ?? 0) === 1)
+    .map(([k, v]) => Number(v["1"] ?? k))
+    .filter((n) => Number.isFinite(n) && n > 0))].slice(0, 5);
+  if (!flowerIds.length) { log("[shareReward] 无培育中的花（status=1），跳过分享"); return; }
+  for (const flowerId of flowerIds) {
+    if (signal?.aborted) return;
+    const v = await step(session, log, "usr.share",
+      { shareId: 1, ext: { opType: 2, id: flowerId } }, `[shareReward] 培育分享 ${flowerId}`);
+    if (!v) break; // 被拒（多半今日已分享）就停，不逐朵刷失败
+    await sleep(stepDelay(opts));
+  }
 });
 
 // 客户端 PVideoDouble._tap_btn_video → UT.share(11,{opType:1}) → usr.share。
@@ -817,10 +861,29 @@ registerModule("guildRedpack", "公会红包", async ({ session, log, signal, op
 
 /* ---------------------------------------------------------------- 商店系 */
 
-// 商店礼包（免费礼包）
-registerModule("shopGiftbag", "商店礼包", async ({ session, log, opts }) => {
+// 商店礼包（免费礼包）：giftAll 一键领取之外，商城还有免费元宝礼包
+// usr.share{shareId:8,ext:{opType:1,id:1}}，dLimit=4/天、间隔 2 小时。
+// 今日已领看分享块 31.0[8] recvCnt（日切见 shareRecvCnt），上次成功看 recvTime=4（缺失用 uTime=6）；
+// 每轮最多领 1 次，间隔没到不盲发。
+registerModule("shopGiftbag", "商店礼包", async ({ session, log, signal, opts }) => {
+  if (signal?.aborted) return;
   await step(session, log, "shopGiftbag.enter", {}, "[shopGiftbag] 看板");
+  if (signal?.aborted) return;
   await step(session, log, "shop.giftAll", {}, "[shopGiftbag] 一键领取");
+  if (signal?.aborted) return;
+  const recvCnt = shareRecvCnt(session, 8);
+  if (recvCnt >= 4) { log("[shopGiftbag] 商城免费元宝礼包今日已领满 4/4"); return; }
+  const s = shareState(session, 8);
+  const last = Number(s["4"] || s["6"] || 0);
+  const waitMs = last > 0 ? last + 2 * 3600000 - Date.now() : 0;
+  if (waitMs > 0) {
+    log(`[shopGiftbag] 商城免费元宝礼包今日 ${recvCnt}/4，约 ${Math.ceil(waitMs / 60000)} 分钟后可再领`);
+    return;
+  }
+  await sleep(stepDelay(opts));
+  if (signal?.aborted) return;
+  await step(session, log, "usr.share", { shareId: 8, ext: { opType: 1, id: 1 } },
+    `[shopGiftbag] 商城免费元宝礼包 ${recvCnt + 1}/4`);
   await sleep(stepDelay(opts));
 });
 
@@ -997,17 +1060,22 @@ function classifyLands(map, now) {
 }
 
 /**
- * 已培育花种集合（块 101 = ICultivateTot{0:{[flowerId]:ICultivate}}）。
+ * 已培育花种集合（块 101 = ICultivateTot{0:{[flowerId]:ICultivate{flowerId:1,status:4}}}）。
  * 服务端只允许种「培育成功」的花，否则回「花朵培育尚未成功」。
  * 实测：549 种花种在背包里，只有 195 种在培育表里 → 不滤会挑到不能种的。
- * 培育表为空时返回 null（不做过滤，保持原行为）。
+ * 只取 status=2（已培育成功）；status=0 待培育 / 1 培育中都不进种植池。
+ * 培育表无数据时返回 null（不做过滤，保持原行为）；有表但无一朵培育成功时
+ * 返回空集（种植池随之为空、跳过种植），不能返回 null 把未培育花放进来。
  */
 function cultivatedSet(session) {
   const blk = session?.loginData?.["101"] ?? session?.loginData?.[101];
   const m = blk && (blk["0"] ?? blk[0]);
-  if (!m || typeof m !== "object") return null;
-  const ids = Object.keys(m).map(Number).filter((n) => Number.isFinite(n) && n > 0);
-  return ids.length ? new Set(ids) : null;
+  if (!m || typeof m !== "object" || !Object.keys(m).length) return null;
+  const ids = Object.entries(m)
+    .filter(([, v]) => v && typeof v === "object" && Number(v["4"] ?? 0) === 2)
+    .map(([k, v]) => Number(v["1"] ?? k))
+    .filter((n) => Number.isFinite(n) && n > 0);
+  return new Set(ids);
 }
 
 /* 单批地块上限：一次 plantBatch 失败只损失这么多块，不会整场清零 */
@@ -1448,6 +1516,17 @@ registerModule("landPlant", "种花配置", async ({ session, log, signal, opts,
     if (freeMin > 0) log(`[landPlant] 免费加速（阈值 ${freeMin} 分钟，服务端整包处理）`);
     const v = await step(session, log, "usrLand.speedUpFree", {}, "[landPlant] 免费加速");
     if (v && Object.keys(v).length) await sleep(stepDelay(opts));
+    // 养花视频加速：usr.share{shareId:3,ext:{opType:1}}，6 次/天；
+    // 今日已领看分享块 31.0[3] recvCnt（日切见 shareRecvCnt）。
+    // 每轮最多补满剩余次数，回包空/被拒（无进展）即停，不盲刷。
+    for (let i = shareRecvCnt(session, 3); i < 6; i++) {
+      if (signal?.aborted) return;
+      if (shareRecvCnt(session, 3) >= 6) break;
+      const sv = await step(session, log, "usr.share", { shareId: 3, ext: { opType: 1 } },
+        `[landPlant] 养花视频加速 ${i + 1}/6`);
+      if (!sv || !Object.keys(sv).length) break;
+      await sleep(stepDelay(opts));
+    }
   }
   if (conf.use_speed_card) {
     const limit = Math.max(1, Number(conf.speed_limit ?? 20));
@@ -1609,6 +1688,7 @@ registerModule("friendStealFull", "好友偷花", async ({ session, log, signal,
 
   let done = 0;
   let dailyDone = false;
+  let limitHits = 0;
   // 夜间模式：配置 use_remaining_at_night 且已到 22 点后 → 不再限制「花灵优先」，剩余次数也偷普通花
   const hour = new Date().getHours();
   const nightMode = !!conf.use_remaining_at_night && (hour >= 22 || hour < 6);
@@ -1643,8 +1723,9 @@ registerModule("friendStealFull", "好友偷花", async ({ session, log, signal,
       const stolenBy = (L?.["4"] || []).map(Number);
       if (me && stolenBy.includes(me)) continue;          // 我已偷过
       const elvesId = Number(L?.["6"] ?? 0);
+      // avoid_elf_land 只避开带花灵的地（上一行已处理）；普通地不能连带跳过，
+      // 旧逻辑在这里无条件 continue，avoid=true 时目标恒为 0、偷花长期零产出。
       if (elvesId > 0) { if (stealElvesMode) elfTargets.push(Number(landId)); continue; }
-      if (conf.avoid_elf_land) continue;
       // 品质 / 花朵过滤
       if (onlyIds.size && !onlyIds.has(flowerId)) continue;
       if (excIds.has(flowerId)) continue;
@@ -1724,14 +1805,19 @@ registerModule("friendStealFull", "好友偷花", async ({ session, log, signal,
       }
     }
 
-    // 没偷到就试一键偷（兜底：可能是花灵地或过滤后无目标）
-    if (stealNormal && !holdNormal && !targets.length && !elfTargets.length) {
+    // 没偷到就试一键偷（兜底）；有品质/花朵筛选时不兜底，避免偷到不想要的花。
+    // 单个好友回日限文案不终止整轮（可能是该好友已被偷满），连续 3 个才判当日用完。
+    if (stealNormal && !holdNormal && !needPrecise && !targets.length && !elfTargets.length) {
       try {
         const v = await session.send("frdSteal.stealOneKey", { frdUid: f.uid }, 8000);
         if (v && Object.keys(v).length) { done++; log(`[steal] ${f.uid} 一键偷成功`); }
       } catch (e) {
         if (isCriticalSessionError(e)) throw e;
-        if (engine.isDailyLimitMsg(String(e.message || ""))) dailyDone = true;
+        if (engine.isDailyLimitMsg(String(e.message || ""))) {
+          limitHits++;
+          if (limitHits >= 3) dailyDone = true;
+          else log(`[steal] ${f.uid} 一键偷回日限文案（${limitHits}/3），换下一个好友`);
+        }
       }
       await sleep(stepDelay(opts));
     }

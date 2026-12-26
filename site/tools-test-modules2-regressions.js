@@ -161,12 +161,15 @@ async function testVideoDoubleAndShare() {
     const f = fixture({ 118: { 2: 0 } }, async () => { throw Object.assign(new Error(code), { code }); });
     await assert.rejects(run("videoDouble", f), (e) => e.code === code, `双倍金币应传播 ${code}`);
   }
-  const share = fixture();
+  const share = fixture({ 101: { 0: { 1001: { 1: 1001, 4: 1 }, 1002: { 1: 1002, 4: 2 } } } });
   await run("shareReward", share);
-  assert.deepEqual(share.calls, [{ op: "usr.share", body: { shareId: 1, ext: {} } }], "普通分享成功后也不得追加客户端未使用的afterShare");
+  assert.deepEqual(share.calls, [{ op: "usr.share", body: { shareId: 1, ext: { opType: 2, id: 1001 } } }], "培育分享只发培育中花且带opType/id，不得裸发或追加afterShare");
+  const noCult = fixture();
+  await run("shareReward", noCult);
+  assert.equal(noCult.calls.length, 0, "无培育中花不裸发shareId=1");
   const custom = fixture(); custom.context.cfg = { share_reward: { share_id: 7, ext: { test: 1 } } };
   await run("shareReward", custom);
-  assert.deepEqual(custom.calls, [{ op: "usr.share", body: { shareId: 7, ext: { test: 1 } } }], "保留已配置分享参数");
+  assert.deepEqual(custom.calls, [{ op: "usr.share", body: { shareId: 7, ext: { opType: 2, test: 1 } } }], "保留已配置分享参数并补opType");
 }
 
 async function testHarvestActualCount() {
@@ -211,7 +214,8 @@ async function testBenefitAvailability() {
   for (const [count, elapsed, expected] of [[0, 1000, 0], [0, 7200001, 2], [3, 1000, 3], [7, 7200001, 8]]) {
     const f = fixture({ 116: { 0: { 1: count, 2: now - elapsed } } }, async (op) => op.endsWith("enterBox") ? {} : ({ 116: { 0: { 1: 0, 2: now } } }));
     await run("benefitBox", f);
-    assert.equal(f.calls.filter((c) => c.op === "benefitBox.draw").length, expected, "福利箱按真实每小时恢复、最多8次，不靠报错试次数");
+    assert.equal(f.calls.filter((c) => c.op === "benefitBox.draw").length, expected + 1, "福利箱免费次数按真实每小时恢复、最多8次，另加share12分享抽1次");
+    assert.equal(f.calls.filter((c) => c.op === "usr.share" && c.body.shareId === 12).length, 1, "福利宝箱分享抽每天补发1次");
   }
   const entered = fixture({ 116: { 0: { 1: 0, 2: now } } }, async (op) => op.endsWith("enterBox") ? { 116: { 0: { 1: 1 } } } : {});
   await run("benefitBox", entered);

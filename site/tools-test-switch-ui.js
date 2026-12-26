@@ -25,7 +25,7 @@ for (const rel of ["public-v2/app.js", "public/app.js"]) {
 
 // 预设红线不变：付费/消耗模块与开关不由任何预设开启
 const tools = fs.readFileSync(path.join(__dirname, "v2/tools.js"), "utf8");
-assert.ok(tools.includes('const PRESET_NEVER_ON = ["shop_giftbag", "vip_shop", "guild_shop", "peddler", "shop_cultivate", "material_refining", "bag_use", "auto_makeup_sign"]'),
+assert.ok(tools.includes('const PRESET_NEVER_ON = ["vip_shop", "guild_shop", "peddler", "shop_cultivate", "material_refining", "bag_use"]'),
   "预设永不开清单不变");
 assert.ok(tools.includes("on: ALL_MODULE_KEYS.filter((k) => !PRESET_NEVER_ON.includes(k))"),
   "全自动预设仍排除付费/消耗模块");

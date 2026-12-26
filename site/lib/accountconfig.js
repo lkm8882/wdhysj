@@ -3,7 +3,7 @@
  * accountconfig.js — 账号级挂机配置 schema，与参考站面板 account_config 完全同构。
  * 默认值取自参考站 账号（s1234.示例昵称）的实测生效配置。
  *
- * 结构：script_modules（66 个功能开关）+ 每个模块的参数对象。
+ * 结构：script_modules（70 个功能开关）+ 每个模块的参数对象。
  * 存储：accounts.opts 列（JSON），config_revision 为内容哈希，用于导入导出比对。
  */
 const crypto = require("node:crypto");
@@ -131,7 +131,7 @@ function defaultConfig() {
       auto_reject: true, cultivable_only: true, daily_finish_limit: 0,
       flower_shop_coin_amounts: [], execute_time_start: "00:00",
     },
-    court_order: { auto_complete: false, quality_filter: [], free_refresh_on_filtered: false },
+    court_order: { auto_complete: true, quality_filter: [], free_refresh_on_filtered: false },
     team_order_config: {
       buy_again: false, quality_filter: [], only_cultivated: false, execute_time_end: "23:59",
       exclude_flower_ids: [], execute_time_start: "00:00", skip_submit_flower: false,
@@ -139,8 +139,8 @@ function defaultConfig() {
     },
     guild: {
       race_box: true, take_mode: "quality", land_plant: false, plant_mode: "quality",
-      share_auto: true, share_mode: "most_stock", share_take: false, build_video: true,
-      land_harvest: true, redpack_auto: false, energy_forest: false,
+      share_auto: true, share_mode: "most_stock", share_take: true, build_video: true,
+      land_harvest: true, redpack_auto: true, energy_forest: true,
       race_priority: {
         vip_shop: 0, cultivate: 3, flower_art: 2, pearl_hire: 3, court_order: 2, flower_rack: 2,
         friend_steal: 3, land_harvest: 1, pet_interact: 3, material_shop: 3, customer_order: 2,
@@ -202,14 +202,14 @@ function defaultConfig() {
       },
       weizi: [], jycall: [], qimiao: [],
       shihua: { auto_buy_gift: false, fragment_limit: 0 },
-      huajian: { auto_do_task: false, auto_unlock_slot: false, max_unlock_slot: 0, task_priority: {} },
+      huajian: { auto_do_task: true, auto_unlock_slot: false, max_unlock_slot: 0, task_priority: {} },
       huayang: { game_speed: "1倍速", stamina_collect: true, auto_play: true, auto_progress_box: true },
       yingxin: [], yuexiao: [],
       fengcang: { fast_game: false, show_result: false, fail_restart: false },
       huaxiang: [],
       xianghui: { auto_play: true, game_speed: "普通", auto_reward: true, stamina_collect: true, auto_progress_box: true },
       hongbaoyu: [], yaoqianshu: [],
-      cyclic_vase: { auto_buy_gift: true, auto_shop_exchange: true },
+      cyclic_vase: { auto_buy_gift: false, auto_shop_exchange: false },
       tianyuanqiqi: {
         auto_merge: true, game_speed: "1倍速", auto_reward: true, task_driven: true,
         stamina_collect: true, auto_progress_box: true, refresh_low_orders: false,

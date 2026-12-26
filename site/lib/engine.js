@@ -207,7 +207,8 @@ const TOGGLE_MODULES = {
   water_bucket: ["waterDropsFull"],
   benefit_box: ["benefitBox"],
   daily_sign: ["dailySign"],
-  daily_task: ["tasks", "dailyDigest"],
+  // salary 每日工资、achTask 成就任务无独立开关，随每日任务跑（均为免费领取）
+  daily_task: ["tasks", "dailyDigest", "salary", "achTask"],
   weekly_task: ["weeklyTask"],
   random_event: ["randomEvent"],
   satin_orders: ["satinOrders"],
@@ -251,7 +252,10 @@ const TOGGLE_MODULES = {
   // 活动：有专门玩法的走专属模块，其余走通用领取
   act_yule: ["actYule"],
   act_weizi: ["actFlowerBattle"],
-  act_jycall: ["actGeneric"],
+  // actHoney 百花成蜜、actStarryGarden 星耀花园无独立开关，随活动通用开关跑（免费领取/点赞）
+  // bestie 挚友暂不接：实现含 bestie.unlockSlot 解锁位（疑似付费/消耗）且自动同意挚友申请，待确认后再接
+  // moneyTree 摇钱树不接：与 act_yaoqianshu 的 actGeneric 通用领取重叠
+  act_jycall: ["actGeneric", "actHoney", "actStarryGarden"],
   act_qimiao: ["actGeneric"],
   act_shihua: ["actShihua"],
   act_huajian: ["actHuajian"],
