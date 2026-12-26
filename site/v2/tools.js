@@ -116,7 +116,7 @@ function buildTools({ sched = null, overviewData, activitiesData }) {
             id: a.id, gameUser: a.gameUser, nick: a.nick, server: a.server,
             status: a.status, running: !!a.run, sessionReady: a.sessionReady,
             autoStart: a.autoStart, lastError: a.lastError,
-            modules: a.modules, land: a.land, today: a.today,
+            modules: a.modules, land: a.land, resource: a.resource, today: a.today,
           })),
         };
       },

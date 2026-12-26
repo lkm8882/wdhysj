@@ -34,6 +34,7 @@ function decodeResource(full) {
     gold: p[44] ?? null,
     diamond: p[41] ?? null,
     water: wh[7] ?? 0,                 // 水滴是物品 7
+    speedup_card: wh[1001] ?? 0,       // 加速卡是物品 1001
     water_max: attr(22) ?? full[166]?.[23] ?? 0,
     reputation: attr(33) ?? 0,
     charm: p[51] ?? 0,                 // 人气/爱心（待确认语义，原样透传）
