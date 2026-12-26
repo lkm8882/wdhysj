@@ -1,92 +1,15 @@
 "use strict";
 /**
- * 第二批表结构：把参考站 165 个 API 背后的数据模型补齐。
- * 板块：billing（代币/分钟计费）、redeem（兑换码）、payment（支付）、
- *       invitation（邀请）、announcements（公告）、audit（审计）、
- *       market（花市）、proxy_pool（代理池）、workers（worker 监管）、
- *       transfer（分钟转账码）。
+ * 第二批表结构。
+ * 板块：invitation（邀请）、announcements（公告）、audit（审计）、
+ *       market（花市）、proxy_pool（代理池）、workers（worker 监管）、游戏兑换码。
+ * 计费系统已去除（开源自托管）：新装不再建代币/充值码/支付/转账码表；
+ * 旧库已有表保留不删，只是不再有代码读写。
  * 与 db.js 同库（node:sqlite），幂等可重复执行。
  */
 const { db } = require("./db");
 
 db.exec(`
-/* ------------------------------------------------ billing：访问代币 */
-CREATE TABLE IF NOT EXISTS billing_tokens (
-  id               INTEGER PRIMARY KEY AUTOINCREMENT,
-  user_id          INTEGER REFERENCES users(id) ON DELETE SET NULL,
-  name             TEXT NOT NULL,
-  token            TEXT NOT NULL UNIQUE,
-  balance_minutes  INTEGER NOT NULL DEFAULT 0,
-  total_recharged  INTEGER NOT NULL DEFAULT 0,
-  billing_type     TEXT NOT NULL DEFAULT 'prepaid',   -- prepaid 预扣 / postpaid 后付
-  is_enabled       INTEGER NOT NULL DEFAULT 1,
-  invite_enabled   INTEGER NOT NULL DEFAULT 1,
-  cloudview_enabled INTEGER NOT NULL DEFAULT 0,
-  note             TEXT,
-  created_by       INTEGER,
-  created_at       INTEGER NOT NULL,
-  updated_at       INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS billing_transactions (
-  id            INTEGER PRIMARY KEY AUTOINCREMENT,
-  token_id      INTEGER REFERENCES billing_tokens(id) ON DELETE SET NULL,
-  user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  type          TEXT NOT NULL,          -- recharge/adjust/consume/refund/redeem/transfer_in/transfer_out/signup
-  delta_minutes INTEGER NOT NULL,
-  balance_after INTEGER NOT NULL,
-  reason        TEXT NOT NULL DEFAULT '',
-  operator_id   INTEGER,
-  run_id        INTEGER,
-  created_at    INTEGER NOT NULL
-);
-
-/* ------------------------------------------------ redeem：兑换码 */
-CREATE TABLE IF NOT EXISTS redeem_codes (
-  id         INTEGER PRIMARY KEY AUTOINCREMENT,
-  code       TEXT NOT NULL UNIQUE,
-  minutes    INTEGER NOT NULL,
-  batch      TEXT NOT NULL DEFAULT '',
-  note       TEXT,
-  status     TEXT NOT NULL DEFAULT 'unused',   -- unused/used/disabled
-  created_by INTEGER,
-  used_by    INTEGER REFERENCES users(id) ON DELETE SET NULL,
-  used_at    INTEGER,
-  created_at INTEGER NOT NULL
-);
-
-/* ------------------------------------------------ payment：支付 */
-CREATE TABLE IF NOT EXISTS payment_products (
-  id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  name        TEXT NOT NULL,
-  description TEXT NOT NULL DEFAULT '',
-  price_yuan  INTEGER NOT NULL,               -- 分为单位，避免浮点
-  minutes     INTEGER NOT NULL,
-  bonus_minutes INTEGER NOT NULL DEFAULT 0,
-  type        TEXT NOT NULL DEFAULT 'minutes', -- minutes/vip
-  is_enabled  INTEGER NOT NULL DEFAULT 1,
-  sort        INTEGER NOT NULL DEFAULT 0,
-  created_at  INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS payment_orders (
-  id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  order_no    TEXT NOT NULL UNIQUE,
-  user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  product_id  INTEGER REFERENCES payment_products(id) ON DELETE SET NULL,
-  product_name TEXT NOT NULL DEFAULT '',
-  amount_yuan INTEGER NOT NULL,
-  minutes     INTEGER NOT NULL,
-  status      TEXT NOT NULL DEFAULT 'pending', -- pending/paid/cancelled/expired
-  channel     TEXT NOT NULL DEFAULT 'alipay',
-  pay_url     TEXT,
-  trade_no    TEXT,
-  remark      TEXT,
-  paid_at     INTEGER,
-  expired_at  INTEGER,
-  created_at  INTEGER NOT NULL
-);
-
 /* ------------------------------------------------ invitation：邀请 */
 CREATE TABLE IF NOT EXISTS invitations (
   id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -174,19 +97,6 @@ CREATE TABLE IF NOT EXISTS market_orders (
   delivered_at INTEGER
 );
 
-/* ------------------------------------------------ transfer：分钟转账码 */
-CREATE TABLE IF NOT EXISTS transfer_codes (
-  id         INTEGER PRIMARY KEY AUTOINCREMENT,
-  code       TEXT NOT NULL UNIQUE,
-  from_user  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  minutes    INTEGER NOT NULL,
-  status     TEXT NOT NULL DEFAULT 'unused',   -- unused/used/expired
-  used_by    INTEGER REFERENCES users(id) ON DELETE SET NULL,
-  created_at INTEGER NOT NULL,
-  used_at    INTEGER,
-  expired_at INTEGER NOT NULL
-);
-
 /* ------------------------------------------------ proxy_pool：代理池 */
 CREATE TABLE IF NOT EXISTS proxy_pool (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -220,7 +130,7 @@ CREATE TABLE IF NOT EXISTS workers (
 );
 
 /* ------------------------------------------------ 游戏兑换码（游戏内 redeem.useCode） */
-/* 与 billing 的 redeem_codes 不同：这里是游戏里的兑换码（码本身给游戏内奖励），
+/* 游戏里的兑换码（码本身给游戏内奖励），
  * 不是用来充值分钟的。数据源直接取上游面板的 /api/accounts/:id/redeem-codes。 */
 CREATE TABLE IF NOT EXISTS game_redeem_codes (
   id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -240,10 +150,6 @@ CREATE TABLE IF NOT EXISTS game_redeem_attempts (
   PRIMARY KEY (account_id, code)
 );
 
-CREATE INDEX IF NOT EXISTS idx_btx_token   ON billing_transactions(token_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_btx_user    ON billing_transactions(user_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_pay_user    ON payment_orders(user_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_pay_status  ON payment_orders(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_mkt_entries ON market_sell_entries(status, flower_id);
 CREATE INDEX IF NOT EXISTS idx_mkt_orders  ON market_orders(buyer_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit       ON audit_logs(created_at DESC);

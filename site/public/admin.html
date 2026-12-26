@@ -85,7 +85,7 @@
     <div class="card">
       <h2>用户</h2>
       <div class="tablewrap">
-        <table id="users"><thead><tr><th>ID</th><th>用户名</th><th>角色</th><th>余额</th><th>账号</th><th>状态</th><th>调整时长</th></tr></thead><tbody></tbody></table>
+        <table id="users"><thead><tr><th>ID</th><th>用户名</th><th>角色</th><th>账号</th><th>状态</th><th>操作</th></tr></thead><tbody></tbody></table>
       </div>
     </div>
 
@@ -113,7 +113,6 @@
       <div style="padding:16px;display:grid;gap:14px">
         <div class="row" style="display:flex;gap:12px;flex-wrap:wrap">
           <label style="flex:1;min-width:150px">每用户并发上限<input id="s-conc" style="width:100%;padding:8px 10px" /></label>
-          <label style="flex:1;min-width:150px">注册赠送分钟<input id="s-signup" style="width:100%;padding:8px 10px" /></label>
           <label style="flex:2;min-width:240px">抓包目录 watch_dir<input id="s-watch" style="width:100%;padding:8px 10px" placeholder="mitm 落盘目录，用于 token 热更新" /></label>
         </div>
         <div>
@@ -173,17 +172,15 @@ async function load() {
   ]);
   const s = ov.stats;
   $("#kpis").innerHTML = [
-    ["用户", s.users], ["账号", s.accounts], ["运行中", s.running], ["失败", s.failed], ["总余额", s.minutes + " 分钟"],
+    ["用户", s.users], ["账号", s.accounts], ["运行中", s.running], ["失败", s.failed],
   ].map(([k, v]) => `<div class="kpi"><b>${v}</b><span>${k}</span></div>`).join("");
 
   $("#users tbody").innerHTML = us.users.map((u) => `
     <tr>
       <td>${u.id}</td><td>${esc(u.username)}</td><td>${esc(u.role)}</td>
-      <td>${u.minutes}</td><td>${u.accounts}</td>
+      <td>${u.accounts}</td>
       <td>${u.isActive ? "正常" : "<span style='color:var(--err)'>禁用</span>"}</td>
       <td>
-        <input id="m-${u.id}" placeholder="±分钟" style="width:80px;padding:5px 8px" />
-        <button class="pri" data-addmin="${u.id}">调整</button>
         <button data-toggle="${u.id}" data-active="${u.isActive ? 1 : 0}">${u.isActive ? "禁用" : "启用"}</button>
       </td>
     </tr>`).join("");
@@ -206,7 +203,6 @@ async function load() {
 
   // 设置
   $("#s-conc").value = ov.settings.max_running_per_user;
-  $("#s-signup").value = ov.settings.signup_minutes;
   $("#s-watch").value = ov.settings.watch_dir || "";
   let defaultMods = [];
   try { defaultMods = JSON.parse(ov.settings.default_modules); } catch { defaultMods = String(ov.settings.default_modules || "").split(",").filter(Boolean); }
@@ -219,12 +215,6 @@ document.addEventListener("click", async (ev) => {
   const t = ev.target.closest("button");
   if (!t) return;
   try {
-    if (t.dataset.addmin) {
-      const delta = Number($(`#m-${t.dataset.addmin}`).value);
-      if (!delta) return toast("请输入分钟数，可为负", "err");
-      await api("/api/admin/minutes", { method: "POST", body: { userId: Number(t.dataset.addmin), delta, reason: "admin-panel" } });
-      toast("已调整时长"); load();
-    }
     if (t.dataset.toggle) {
       await api("/api/admin/users/active", { method: "POST", body: { userId: Number(t.dataset.toggle), active: t.dataset.active !== "1" } });
       load();
@@ -266,7 +256,6 @@ $("#save-set").onclick = async () => {
     const mods = $$("#s-mods input[data-mod]").filter((x) => x.checked).map((x) => x.dataset.mod);
     const body = {
       max_running_per_user: $("#s-conc").value,
-      signup_minutes: $("#s-signup").value,
       watch_dir: $("#s-watch").value.trim(),
       default_modules: mods,
     };

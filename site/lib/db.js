@@ -1,7 +1,7 @@
 "use strict";
 /**
  * 数据层：node:sqlite 内置，零依赖。
- * 表结构就是挂机站的骨架：用户 → 余额 → 账号 → 运行记录 → 流水。
+ * 表结构就是挂机站的骨架：用户 → 账号 → 运行记录（开源自托管，无计费）。
  */
 const { DatabaseSync } = require("node:sqlite");
 const path = require("node:path");
@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS users (
   username     TEXT NOT NULL UNIQUE,
   pass_hash    TEXT NOT NULL,
   role         TEXT NOT NULL DEFAULT 'user',
-  minutes      INTEGER NOT NULL DEFAULT 0,
+  minutes      INTEGER NOT NULL DEFAULT 0, -- 旧计费遗留列，保留兼容旧库，不再读写
   is_active    INTEGER NOT NULL DEFAULT 1,
   created_at   INTEGER NOT NULL
 );
@@ -95,15 +95,6 @@ CREATE TABLE IF NOT EXISTS runs (
   error       TEXT,
   log         TEXT NOT NULL DEFAULT '',
   created_at  INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS ledger (
-  id         INTEGER PRIMARY KEY AUTOINCREMENT,
-  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  delta      INTEGER NOT NULL,
-  reason     TEXT NOT NULL,
-  run_id     INTEGER,
-  created_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -144,7 +135,6 @@ CREATE TABLE IF NOT EXISTS account_stats (
 
 CREATE INDEX IF NOT EXISTS idx_runs_user ON runs(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_account ON runs(account_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_ledger_user ON ledger(user_id, created_at DESC);
 -- 列表/调度都按 id DESC 取最近几条：复合索引让它走 covering index，不再 temp b-tree 排序，
 -- 也不用为了排序把带大日志的整行读出来。
 CREATE INDEX IF NOT EXISTS idx_runs_user_id ON runs(user_id, id DESC);
@@ -226,8 +216,6 @@ const q = {
   insertUser: db.prepare(
     "INSERT INTO users(username, pass_hash, role, minutes, created_at) VALUES(?, ?, ?, ?, ?)"
   ),
-  addMinutes: db.prepare("UPDATE users SET minutes = minutes + ? WHERE id = ?"),
-  setMinutes: db.prepare("UPDATE users SET minutes = ? WHERE id = ?"),
   setPassword: db.prepare("UPDATE users SET pass_hash = ? WHERE id = ?"),
   setActive: db.prepare("UPDATE users SET is_active = ? WHERE id = ?"),
   listUsers: db.prepare("SELECT * FROM users ORDER BY id"),
@@ -305,11 +293,6 @@ const q = {
      ON CONFLICT(run_id) DO UPDATE SET tail = substr(tail || excluded.tail, -800)`
   ),
 
-  insertLedger: db.prepare(
-    "INSERT INTO ledger(user_id, delta, reason, run_id, created_at) VALUES(?, ?, ?, ?, ?)"
-  ),
-  ledgerOf: db.prepare("SELECT * FROM ledger WHERE user_id = ? ORDER BY id DESC LIMIT ?"),
-
   insertTemplate: db.prepare(
     "INSERT INTO config_templates(user_id, name, config, is_public, created_at) VALUES(?, ?, ?, ?, ?)"
   ),
@@ -342,7 +325,6 @@ const q = {
       (SELECT COUNT(*) FROM users)                          AS users,
       (SELECT COUNT(*) FROM accounts)                       AS accounts,
       (SELECT COUNT(*) FROM runs WHERE status = 'running')   AS running,
-      (SELECT COALESCE(SUM(minutes),0) FROM users)           AS minutes,
       (SELECT COUNT(*) FROM runs WHERE status = 'failed')    AS failed
   `),
 };
@@ -387,7 +369,7 @@ function listRunsOfUser(userId, { limit = 20, beforeId = null, accountId = null 
 
 /**
  * 日志保留策略：删除 3 天前的运行记录（含 log 本体，run_log_tails 级联删除）
- * 与审计日志。只删日志类数据：account_stats 每日统计、ledger 流水一律保留，
+ * 与审计日志。只删日志类数据：account_stats 每日统计一律保留，
  * 今日收益统计不受影响。queued/running 的运行记录永不删（哪怕创建时间再早）。
  * 空间回收：增量 vacuum 分批释放空闲页 + WAL checkpoint，不长时间阻塞托管；
  * 老库 auto_vacuum=0 时先切到 INCREMENTAL 并 VACUUM 一次完成转换（仅首次）。

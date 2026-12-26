@@ -1,14 +1,14 @@
 "use strict";
 /**
- * 调度器：队列 → 并发 → 计费 → 收尾。
- * 计费口径与商业挂机站一致：按运行分钟数扣，扣到 0 自动停。
+ * 调度器：队列 → 并发 → 统计落库 → 收尾。
+ * 开源自托管，无计费：不扣分钟、不查余额，启动只看账号与并发上限。
  */
 const { q, now, getSetting, appendRunLog } = require("./db");
 const engine = require("./engine");
 require("./modules"); // 注册挂机模块（engine 已加载完，无循环依赖）
 const runner = require("./engine-v2");
 
-const RUNNING = new Map(); // runId -> { acct: AbortController, lastBillAt, billedMinutes }
+const RUNNING = new Map(); // runId -> { acct: AbortController, lastStatsAt, stats, accountId, session }
 
 const settingInt = (k, d) => Number(getSetting(k, String(d)));
 
@@ -61,7 +61,7 @@ function finish(runId, status, error) {
   q.updateRunMeta.run(status, run.started_at ?? now(), now(), minutes, error ?? null, runId);
   RUNNING.delete(runId);
   q.setAccountStatus.run("idle", error ?? null, run.account_id);
-  logTo(runId, `[sched] 结束：${status}${error ? " · " + error : ""} · 计费 ${minutes} 分钟`);
+  logTo(runId, `[sched] 结束：${status}${error ? " · " + error : ""} · 运行 ${minutes} 分钟`);
   flushLog(runId);
 }
 
@@ -72,7 +72,7 @@ async function startRun(run) {
   const acct = new AbortController();
   const { StatsCollector } = require("./stats");
   const stats = new StatsCollector(account.id);
-  RUNNING.set(run.id, { acct, lastBillAt: now(), stats, accountId: account.id, session: null });
+  RUNNING.set(run.id, { acct, lastStatsAt: now(), stats, accountId: account.id, session: null });
   q.updateRunMeta.run("running", now(), null, 0, null, run.id);
   q.setAccountStatus.run("running", null, account.id);
 
@@ -144,51 +144,17 @@ async function startRun(run) {
     });
 }
 
-/** 每分钟扣费；扣到 0 就中断。有代币先扣代币（billing_transactions 落流水），否则扣 users.minutes */
-function hasBalance(userId) {
-  const billing = require("./billing");
-  const tokens = billing.S.tokensOfUser.all(userId).filter((t) => t.is_enabled);
-  if (tokens.some((t) => t.balance_minutes > 0)) return true;
-  const u = q.userById.get(userId);
-  return !!u && u.minutes > 0;
-}
-
-function bill() {
-  const billing = require("./billing");
+/** 每分钟把经营统计落库（原计费周期，计费已去除，只留统计 flush） */
+function flushStats() {
   for (const [runId, ctx] of RUNNING) {
     const run = q.runById.get(runId);
     if (!run || run.status !== "running") {
       RUNNING.delete(runId);
       continue;
     }
-    // 经营统计随计费周期落库（每分钟）
+    if (now() - ctx.lastStatsAt < 60000) continue;
     try { ctx.stats?.flush(runId); } catch { /* 统计落库失败不阻塞 */ }
-    if (now() - ctx.lastBillAt < 60000) continue;
-
-    const user = q.userById.get(run.user_id);
-    if (!user) {
-      ctx.acct.abort();
-      finish(runId, "failed", "用户不存在");
-      continue;
-    }
-    // 代币优先
-    const tokens = billing.S.tokensOfUser.all(user.id).filter((t) => t.is_enabled);
-    const token = tokens.find((t) => t.balance_minutes > 0);
-    if (token) {
-      billing.txn({ tokenId: token.id, userId: user.id, type: "consume", delta: -1, reason: "挂机扣费", runId });
-      ctx.lastBillAt = now();
-      continue;
-    }
-    if (user.minutes <= 0) {
-      logTo(runId, "[sched] 余额为 0，停止挂机");
-      ctx.acct.abort();
-      finish(runId, "stopped", "余额不足");
-      continue;
-    }
-
-    q.addMinutes.run(-1, user.id);
-    q.insertLedger.run(user.id, -1, "runtime", runId, now());
-    ctx.lastBillAt = now();
+    ctx.lastStatsAt = now();
   }
 }
 
@@ -197,8 +163,8 @@ function dispatch() {
   const maxPerUser = settingInt("max_running_per_user", 10);
   for (const run of q.queuedRuns.all()) {
     const user = q.userById.get(run.user_id);
-    if (!user || !user.is_active || !hasBalance(user.id)) {
-      finish(run.id, "failed", user ? "余额不足" : "用户不可用");
+    if (!user || !user.is_active) {
+      finish(run.id, "failed", "用户不可用");
       continue;
     }
     const running = q.runningCountOfUser.get(run.user_id).c;
@@ -247,7 +213,7 @@ function requestStart(userId, accountId, isAdmin = false) {
   }
 
   const user = q.userById.get(userId);
-  if (!user || !hasBalance(user.id)) throw Object.assign(new Error("余额不足，请先充值"), { status: 402 });
+  if (!user || !user.is_active) throw Object.assign(new Error("用户不可用"), { status: 403 });
 
   const id = Number(
     q.insertRun.run(accountId, userId, "queued", now()).lastInsertRowid
@@ -288,7 +254,7 @@ function autoStart() {
     if (a.status === "running" || a.status === "queued") continue;
     if (q.activeRunOfAccount.get(a.id)) continue;
     const user = q.userById.get(a.user_id);
-    if (!user || !user.is_active || !hasBalance(user.id)) continue;
+    if (!user || !user.is_active) continue;
     if (q.runningCountOfUser.get(a.user_id).c >= maxPerUser) continue;
     // 冷静期从上次「结束」算起（旧实现从 created_at 算：长跑几小时后失败会立刻重拉，
     // 若失败原因是登录频控，等于在封禁窗口里马上再登一次给封禁续期）。
@@ -316,7 +282,7 @@ function tick() {
   if (ticking) return; // 上一轮还没跑完（同步查询被大日志拖慢时）不叠加
   ticking = true;
   try {
-    bill();
+    flushStats();
     dispatch();
     autoStart();
   } catch (e) {
@@ -327,7 +293,7 @@ function tick() {
 }
 
 function start() {
-  // bill 已包含在 tick 里（5s 一轮，内部按 lastBillAt 满 60s 才扣），不再另设定时器重复查库
+  // 统计 flush 已包含在 tick 里（5s 一轮，内部满 60s 才落库），不再另设定时器重复查库
   setInterval(tick, 5000);
   // 进程重启后，把上次残留的 running 标记为中断；账号状态同步归位
   for (const run of q.recentRuns.all(200)) {

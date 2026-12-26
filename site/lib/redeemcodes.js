@@ -2,8 +2,7 @@
 /**
  * redeemcodes.js — 游戏兑换码（游戏内 redeem.useCode）
  *
- * 与 billing.js 的 redeem_codes 完全无关：
- *   billing 的码 = 充值分钟；这里的码 = 游戏内兑换奖励。
+ * 这里的码 = 游戏内兑换奖励（计费系统已去除，无充值分钟码）。
  *
  * 数据源：本地码表。2026-12-20 起移除第三方站点同步，改为自有收集：
  * TapTap 官方「花园周礼包」公开帖自动抓取（redeemcollect.js，低频），

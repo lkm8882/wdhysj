@@ -1,10 +1,10 @@
 "use strict";
 /**
- * 周边板块公共逻辑：公告、邀请、支付订单、花市。
+ * 周边板块公共逻辑：公告、邀请、花市。计费/支付已去除（开源自托管）。
  * 每个子系统的表都在 schema2.js；这里只放 server 路由直接调用的函数。
  */
 const crypto = require("node:crypto");
-const { db, q, now, getSetting, setSetting } = require("./db");
+const { db, now, getSetting } = require("./db");
 require("./schema2");
 
 const rand = (n) => crypto.randomBytes(Math.ceil(n / 2)).toString("hex").slice(0, n);
@@ -57,20 +57,15 @@ const I = {
   recordsOf: db.prepare("SELECT * FROM invite_records WHERE invitation_id = ? ORDER BY id DESC LIMIT ?"),
 };
 
-function createInvitation(user, { name = "", commissionMinutes = null, inviteeMinutes = null } = {}) {
+function createInvitation(user, { name = "" } = {}) {
   const code = rand(8).toUpperCase();
-  const id = Number(I.insert.run(
-    code, user.id, String(name || ""),
-    commissionMinutes ?? Number(getSetting("invite_commission_minutes", "30")),
-    inviteeMinutes ?? Number(getSetting("invitee_minutes", "60")),
-    now()
-  ).lastInsertRowid);
+  // commission/invitee 分钟列为旧库兼容保留，恒写 0（计费已去除，无邀请奖励）
+  const id = Number(I.insert.run(code, user.id, String(name || ""), 0, 0, now()).lastInsertRowid);
   return I.byId.get(id);
 }
 
 const invView = (r) => ({
   id: r.id, code: r.code, ownerUserId: r.owner_user_id, name: r.name,
-  commissionMinutes: r.commission_minutes, inviteeMinutes: r.invitee_minutes,
   totalInvited: r.total_invited, isEnabled: !!r.is_enabled, createdAt: r.created_at,
 });
 
@@ -78,105 +73,18 @@ function invitationsOf(user) {
   return I.ofOwner.all(user.id).map((r) => ({
     ...invView(r),
     records: I.recordsOf.all(r.id, 50).map((x) => ({
-      id: x.id, inviteeId: x.invitee_id, rewardMinutes: x.reward_minutes, createdAt: x.created_at,
+      id: x.id, inviteeId: x.invitee_id, createdAt: x.created_at,
     })),
   }));
 }
 
-/** 注册时被邀请：发放双方奖励，返回奖励分钟数（无邀请返回 0） */
+/** 注册时被邀请：只计数留痕，无分钟奖励（计费已去除） */
 function applyInvite(code, invitee) {
   const inv = I.byCode.get(String(code || "").trim().toUpperCase());
   if (!inv || !inv.is_enabled || inv.owner_user_id === invitee.id) return 0;
   I.incInvited.run(inv.id);
-  const reward = inv.commission_minutes;
-  if (reward > 0) {
-    q.addMinutes.run(reward, inv.owner_user_id);
-    q.insertLedger.run(inv.owner_user_id, reward, "invite_commission", null, now());
-  }
-  if (inv.invitee_minutes > 0) {
-    q.addMinutes.run(inv.invitee_minutes, invitee.id);
-    q.insertLedger.run(invitee.id, inv.invitee_minutes, "invitee_reward", null, now());
-  }
-  I.insertRecord.run(inv.id, invitee.id, reward, now());
-  return reward;
-}
-
-/* ---------------------------------------------------------------- 支付 */
-
-const P = {
-  insertProduct: db.prepare(
-    `INSERT INTO payment_products(name, description, price_yuan, minutes, bonus_minutes, type, is_enabled, sort, created_at)
-     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ),
-  products: db.prepare("SELECT * FROM payment_products WHERE is_enabled = 1 ORDER BY sort, id"),
-  allProducts: db.prepare("SELECT * FROM payment_products ORDER BY sort, id"),
-  productById: db.prepare("SELECT * FROM payment_products WHERE id = ?"),
-  updateProduct: db.prepare(
-    "UPDATE payment_products SET name = ?, description = ?, price_yuan = ?, minutes = ?, bonus_minutes = ?, type = ?, is_enabled = ?, sort = ? WHERE id = ?"
-  ),
-  toggleProduct: db.prepare("UPDATE payment_products SET is_enabled = CASE WHEN is_enabled = 1 THEN 0 ELSE 1 END WHERE id = ?"),
-  deleteProduct: db.prepare("DELETE FROM payment_products WHERE id = ?"),
-
-  insertOrder: db.prepare(
-    `INSERT INTO payment_orders(order_no, user_id, product_id, product_name, amount_yuan, minutes, status, channel, expired_at, created_at)
-     VALUES(?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`
-  ),
-  orderByNo: db.prepare("SELECT * FROM payment_orders WHERE order_no = ?"),
-  orderById: db.prepare("SELECT * FROM payment_orders WHERE id = ?"),
-  ordersOfUser: db.prepare("SELECT * FROM payment_orders WHERE user_id = ? ORDER BY id DESC LIMIT ?"),
-  allOrders: db.prepare("SELECT * FROM payment_orders ORDER BY id DESC LIMIT ?"),
-  payOrder: db.prepare("UPDATE payment_orders SET status = 'paid', trade_no = ?, paid_at = ? WHERE id = ?"),
-  cancelOrder: db.prepare("UPDATE payment_orders SET status = 'cancelled' WHERE id = ? AND status = 'pending'"),
-  expireOrders: db.prepare("UPDATE payment_orders SET status = 'expired' WHERE status = 'pending' AND expired_at < ?"),
-  orderStats: db.prepare(`
-    SELECT
-      (SELECT COUNT(*) FROM payment_orders)                              AS orders,
-      (SELECT COUNT(*) FROM payment_orders WHERE status = 'paid')         AS paid,
-      (SELECT COALESCE(SUM(amount_yuan), 0) FROM payment_orders WHERE status = 'paid') AS paid_yuan,
-      (SELECT COALESCE(SUM(minutes), 0) FROM payment_orders WHERE status = 'paid')     AS paid_minutes
-  `),
-};
-
-const prodView = (r) => ({
-  id: r.id, name: r.name, description: r.description, priceYuan: r.price_yuan / 100,
-  minutes: r.minutes, bonusMinutes: r.bonus_minutes, type: r.type,
-  isEnabled: !!r.is_enabled, sort: r.sort,
-});
-
-const orderView = (r) => ({
-  id: r.id, orderNo: r.order_no, userId: r.user_id, productId: r.product_id,
-  productName: r.product_name, amountYuan: r.amount_yuan / 100, minutes: r.minutes,
-  status: r.status, channel: r.channel, tradeNo: r.trade_no,
-  paidAt: r.paid_at, createdAt: r.created_at, expiredAt: r.expired_at,
-});
-
-/** 创建订单；expireMinutes 分钟后过期 */
-function createOrder(user, productId, channel = "alipay", expireMinutes = 30) {
-  const prod = P.productById.get(productId);
-  if (!prod || !prod.is_enabled) return null;
-  const orderNo = `PAY${Date.now()}${rand(6).toUpperCase()}`;
-  const t = now();
-  const id = Number(P.insertOrder.run(
-    orderNo, user.id, prod.id, prod.name, prod.price_yuan, prod.minutes + prod.bonus_minutes,
-    String(channel || "alipay"), t + expireMinutes * 60000, t
-  ).lastInsertRowid);
-  const row = P.orderById.get(id);
-  row.pay_url = `${getSetting("pay_gateway", "https://pay.example.com")}/cashier?out_trade_no=${orderNo}&amount=${(prod.price_yuan / 100).toFixed(2)}`;
-  return row;
-}
-
-/** 支付回调入账：幂等（已 paid 直接返回） */
-function markPaid(orderNo, tradeNo) {
-  const o = P.orderByNo.get(String(orderNo || ""));
-  if (!o) return { ok: false, error: "订单不存在" };
-  if (o.status === "paid") return { ok: true, already: true, order: o };
-  if (o.status !== "pending") return { ok: false, error: `订单状态 ${o.status}` };
-  P.payOrder.run(String(tradeNo || ""), now(), o.id);
-  const billing = require("./billing");
-  let token = billing.S.tokensOfUser.all(o.user_id).find((t) => t.is_enabled);
-  if (!token) token = billing.createToken({ userId: o.user_id, name: "默认代币", balanceMinutes: 0, createdBy: o.user_id });
-  billing.txn({ tokenId: token.id, userId: o.user_id, type: "recharge", delta: o.minutes, reason: `支付订单 ${o.order_no}` });
-  return { ok: true, order: P.orderById.get(o.id) };
+  I.insertRecord.run(inv.id, invitee.id, 0, now());
+  return 0;
 }
 
 /* ---------------------------------------------------------------- 花市 */
@@ -269,6 +177,5 @@ function buy(buyer, entryId, qty) {
 module.exports = {
   A, annView, createAnnouncement, listAnnouncements,
   I, invView, createInvitation, invitationsOf, applyInvite,
-  P, prodView, orderView, createOrder, markPaid,
   M, flowerView, entryView, mktOrderView, sell, buy,
 };

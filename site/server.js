@@ -1,8 +1,8 @@
 "use strict";
 /**
  * 自建《我的花园世界》挂机平台 — HTTP 入口
- * 用户侧：注册/登录、绑定账号、启动/停止、余额、流水、日志
- * 管理侧：用户、余额调整、全部账号与运行记录、全局设置
+ * 用户侧：注册/登录、绑定账号、启动/停止、日志
+ * 管理侧：用户、全部账号与运行记录、全局设置（开源自托管，无计费）
  */
 const http = require("node:http");
 const fs = require("node:fs");
@@ -110,7 +110,6 @@ const publicUser = (u) => ({
   id: u.id,
   username: u.username,
   role: u.role,
-  minutes: u.minutes,
   isActive: !!u.is_active,
   createdAt: u.created_at,
 });
@@ -124,7 +123,7 @@ const server = http.createServer(async (req, res) => {
   let m = null;
 
   try {
-    // 第二批路由（billing/payment/invitation/announcement/audit/redeem）优先命中
+    // 第二批路由（announcement/usage/invitation）优先命中
     const ctx = { requireUser, requireAdmin, send, readJson, HttpError };
     if (await routes2.handle(req, res, url, p, ctx)) return;
     if (await routes2admin.handle(req, res, url, p, ctx)) return;
@@ -143,11 +142,10 @@ const server = http.createServer(async (req, res) => {
           String(username),
           auth.hashPassword(String(password)),
           isFirst ? "admin" : "user",
-          Number(getSetting("signup_minutes", "60")),
+          0,
           now()
         ).lastInsertRowid
       );
-      q.insertLedger.run(id, Number(getSetting("signup_minutes", "60")), "signup", null, now());
       const token = auth.createSession(id);
       return send(res, 200, { user: publicUser(q.userById.get(id)) }, {
         "Set-Cookie": `sid=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${60 * 60 * 24 * 14}`,
@@ -176,12 +174,9 @@ const server = http.createServer(async (req, res) => {
     if (p === "/api/me" && req.method === "GET") {
       const u = requireUser(req);
       const running = q.runningCountOfUser.get(u.id).c;
-      const billing = require("./lib/billing");
-      const bal = billing.userBalance(u.id);
       return send(res, 200, {
         user: publicUser(u),
         running,
-        balance: { minutes: bal.minutes, tokenMinutes: bal.totalTokenMinutes, tokens: bal.tokens.length },
         modules: engine.listModules(),
         settings: {
           maxRunningPerUser: Number(getSetting("max_running_per_user", "10")),
@@ -546,7 +541,7 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { ok: true });
     }
 
-    // 管理员：本地码表状态（原第三方同步已移除；区别于 billing 的 /api/admin/redeem-codes）
+    // 管理员：本地码表状态（原第三方同步已移除；游戏兑换码）
     if (p === "/api/admin/game-redeem-codes/sync-latest" && req.method === "POST") {
       const u = requireUser(req);
       if (u.role !== "admin") throw new HttpError(403, "需要管理员");
@@ -893,19 +888,6 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { ok: true });
     }
 
-    if (p === "/api/ledger" && req.method === "GET") {
-      const u = requireUser(req);
-      return send(res, 200, {
-        ledger: q.ledgerOf.all(u.id, 50).map((l) => ({
-          id: l.id,
-          delta: l.delta,
-          reason: l.reason,
-          runId: l.run_id,
-          at: l.created_at,
-        })),
-      });
-    }
-
     /* ---------------- 管理 ---------------- */
 
     if (p === "/api/admin/overview" && req.method === "GET") {
@@ -915,7 +897,6 @@ const server = http.createServer(async (req, res) => {
         stats: s,
         settings: {
           max_running_per_user: getSetting("max_running_per_user", "10"),
-          signup_minutes: getSetting("signup_minutes", "60"),
           default_modules: getSetting("default_modules", '["lazySync","heart"]'),
           watch_dir: getSetting("watch_dir", "D:/WAI/rea/work/nox"),
         },
@@ -930,18 +911,6 @@ const server = http.createServer(async (req, res) => {
           accounts: q.accountsOf.all(u.id).length,
         })),
       });
-    }
-
-    if (p === "/api/admin/minutes" && req.method === "POST") {
-      requireAdmin(req);
-      const { userId, delta, reason } = await readJson(req);
-      const u = q.userById.get(Number(userId));
-      if (!u) throw new HttpError(404, "用户不存在");
-      const d = Number(delta);
-      if (!Number.isFinite(d) || d === 0) throw new HttpError(400, "delta 无效");
-      q.addMinutes.run(d, u.id);
-      q.insertLedger.run(u.id, d, String(reason || "admin-adjust"), null, now());
-      return send(res, 200, { user: publicUser(q.userById.get(u.id)) });
     }
 
     if (p === "/api/admin/users/active" && req.method === "POST") {
@@ -1017,7 +986,7 @@ const server = http.createServer(async (req, res) => {
       requireAdmin(req);
       const body = await readJson(req);
       for (const [k, v] of Object.entries(body)) {
-        if (["max_running_per_user", "signup_minutes", "default_modules", "watch_dir"].includes(k)) {
+        if (["max_running_per_user", "default_modules", "watch_dir"].includes(k)) {
           // 数组/对象存 JSON 串，别让 String() 把数组拍成逗号串
           setSetting(k, v !== null && typeof v === "object" ? JSON.stringify(v) : String(v));
         }
@@ -1042,9 +1011,8 @@ function bootstrap() {
   if (q.stats.get().users === 0) {
     const pass = process.env.ADMIN_PASS || "admin";
     const id = Number(
-      q.insertUser.run("admin", auth.hashPassword(pass), "admin", 600, now()).lastInsertRowid
+      q.insertUser.run("admin", auth.hashPassword(pass), "admin", 0, now()).lastInsertRowid
     );
-    q.insertLedger.run(id, 600, "bootstrap", null, now());
     console.log("=".repeat(56));
     console.log("  首次启动，已创建管理员");
     console.log("  账号：admin");
@@ -1053,7 +1021,6 @@ function bootstrap() {
     console.log("=".repeat(56));
   }
   if (!getSetting("max_running_per_user")) setSetting("max_running_per_user", "10");
-  if (!getSetting("signup_minutes")) setSetting("signup_minutes", "60");
   if (!getSetting("default_modules")) setSetting("default_modules", '["lazySync","heart"]');
   if (!getSetting("watch_dir")) setSetting("watch_dir", "D:/WAI/rea/work/nox");
 }
@@ -1061,7 +1028,7 @@ function bootstrap() {
 bootstrap();
 sched.start();
 
-// 日志保留策略：删除 3 天前的运行/审计日志（统计与流水保留）。
+// 日志保留策略：删除 3 天前的运行/审计日志（统计保留）。
 // 启动后延迟 30 秒清一次（避开启动登录高峰），之后每天清一次。
 function runLogCleanup() {
   try {
