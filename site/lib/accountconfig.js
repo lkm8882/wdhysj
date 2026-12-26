@@ -94,6 +94,7 @@ function defaultConfig() {
     pearl: {
       enable_hire: true, hire_source: ["friend", "recommend", "enemy"], enable_protect: false,
       hire_level_max: 0, hire_level_min: 0, enable_auto_draw: true, enable_free_pearl: true,
+      enable_video_pearl: true,
       hire_ticket_limit: 0, enable_auto_buy_ticket: false, buy_ticket_yuanbao_limit: 25,
       hire_reserve_count: 0, hire_book_tier: 0,
     },

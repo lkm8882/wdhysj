@@ -1298,6 +1298,25 @@ registerModule("pearl", "珍珠", async ({ session, log, signal, opts, cfg }) =>
     await sleep(stepDelay(opts));
   }
 
+  // 2.1) 视频免费珍珠：客户端 UT.share(10,{opType:1}) → usr.share，每日 2 次
+  //（c_share[10].limit=2）。与双倍金币 shareId=11 同一路径，服务端不验 SDK token。
+  // 今日已领次数看分享块 31.0[10]：recvCnt=3、uTime=6（非今日按 0 计）。
+  if (conf.enable_free_pearl !== false && conf.enable_video_pearl !== false) {
+    const shareState = () => session.loginData?.["31"]?.["0"]?.["10"] || {};
+    const todayStart = Math.floor((Date.now() + 8 * 3600000) / 86400000) * 86400000 - 8 * 3600000;
+    const recvCnt = () => (Number(shareState()["6"] ?? 0) >= todayStart ? Number(shareState()["3"] ?? 0) : 0);
+    for (let i = recvCnt(); i < 2; i++) {
+      if (signal?.aborted) return;
+      const before = gs.bagCount(session, 1006);
+      const v = await step(session, log, "usr.share", { shareId: 10, ext: { opType: 1 } }, `[珍珠] 视频免费珍珠 ${i + 1}/2`);
+      if (!v) break;
+      const after = gs.bagCount(session, 1006);
+      log(`[珍珠] 视频珍珠领取后珍珠 ${before} → ${after}`);
+      if (after <= before && recvCnt() <= i) break; // 无进展不盲目重试，下轮再试
+      await sleep(stepDelay(opts));
+    }
+  }
+
   // 2.5) 到期工位结算。
   // 雇佣到期后服务端不清 laborUid，工位在数据上仍显示「有人」。
   // 不结算就永远腾不出空位，新人也雇不进来。逐个 recv，成功的工位会变空闲。
