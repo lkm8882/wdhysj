@@ -253,7 +253,7 @@ const TOGGLE_MODULES = {
   act_yule: ["actYule"],
   act_weizi: ["actFlowerBattle"],
   // actHoney 百花成蜜、actStarryGarden 星耀花园无独立开关，随活动通用开关跑（免费领取/点赞）
-  // bestie 挚友暂不接：实现含 bestie.unlockSlot 解锁位（疑似付费/消耗）且自动同意挚友申请，待确认后再接
+  bestie: ["bestie"], // 挚友只做免费同意申请；unlockSlot 付费（100/200元宝）永不自动发
   // moneyTree 摇钱树不接：与 act_yaoqianshu 的 actGeneric 通用领取重叠
   act_jycall: ["actGeneric", "actHoney", "actStarryGarden"],
   act_qimiao: ["actGeneric"],

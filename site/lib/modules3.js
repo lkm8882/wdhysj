@@ -545,6 +545,18 @@ async function collectActRewards(session, log, opts, act, maxTry = 60) {
     await sleep(Math.min(stepDelay(opts), 400));
   }
 
+  // 活动任务视频奖：折纸5201→share24、烹饪5202→share33、迎新接福5203→share37，
+  // 客户端 PActTaskCell 仅 phase=2（活动进行中）发 UT.share(id,{opType:1,batchId})，
+  // 每日 1 次，奖活动道具+水滴。当前无此三类活动时不发，活动期自动领取。
+  const actVideoShare = { 5201: 24, 5202: 33, 5203: 37 }[Number(act.tmpType)];
+  if (actVideoShare && shareRecvCnt(session, actVideoShare) < 1
+    && (!act.bms || act.bms <= Date.now()) && (!act.ems || act.ems > Date.now())) {
+    const v = await step(session, log, "usr.share",
+      { shareId: actVideoShare, ext: { opType: 1, batchId: bid } },
+      `[活动] ${act.name} 视频奖 share${actVideoShare}`);
+    if (v && Object.keys(v).length) got++;
+  }
+
   if (got) log(`[活动] ${act.name}（${bid}）领取 ${got} 次`);
   return got;
 }
@@ -862,16 +874,23 @@ registerModule("actFlowerBattle", "花战打call", async ({ session, log, signal
         await sleep(stepDelay(opts));
       }
       if (yz.phase === 2) {
-        // 消耗活动道具打call：count=1 逐次，道具不足/达上限即停（不买道具）
-        let draws = 0;
-        for (let i = 0; i < 20; i++) {
-          if (signal?.aborted) return;
-          const v = await step(session, log, "actYzCall.draw", { batchId: bid, count: 1 }, `[打call] 打call ${i + 1}`);
-          if (!v || !Object.keys(v).length) break;
-          draws++;
-          await sleep(Math.min(stepDelay(opts), 800));
+        // 道具来源：c_actYzCall $itemID=1034，dailyRecv 每日+$dailyGetItem[1034,3]
+        // （$dailyMaxItem=20），draw 每 count 耗 $supportCost[1034,1]，奖 1118×100。
+        // 先看背包余额再打，余额 0 不盲发 draw（旧实现每轮撞 $item_noEnough）。
+        const itemCnt = gs.bagCount(session, 1034);
+        if (itemCnt <= 0) {
+          log("[打call] 道具1034余额 0（每日领取已领/已用完），本轮不打call");
+        } else {
+          let draws = 0;
+          for (let i = 0; i < Math.min(itemCnt, 20); i++) {
+            if (signal?.aborted) return;
+            const v = await step(session, log, "actYzCall.draw", { batchId: bid, count: 1 }, `[打call] 打call ${i + 1}`);
+            if (!v || !Object.keys(v).length) break;
+            draws++;
+            await sleep(Math.min(stepDelay(opts), 800));
+          }
+          log(`[打call] 道具1034 ${itemCnt} → 本轮打call ${draws} 次`);
         }
-        if (draws) log(`[打call] 本轮打call ${draws} 次`);
         yz = actCallStates(session).yz || yz;
       }
       const claimable = yz.boxes.filter((b) => yz.totalCount >= b.target && !yz.claimedBoxes.has(b.boxId));
@@ -1764,7 +1783,12 @@ registerModule("flowerMarketFull", "花市", async ({ session, log, signal, opts
   const shelfIds = gs.numKeys(shelves);
   const used = shelfIds.filter((id) => shelves[String(id)]?.["0"]);
   const free = shelfIds.filter((id) => !shelves[String(id)]?.["0"]);
-  log(`[花市] 货架 ${shelfIds.length}：占用 ${used.length} / 空闲 ${free.length}`);
+  // 每日免费上架次数 = 已解锁货架 saleMax 之和 - tdyFrPutCnt + tdyBuyPutCnt - tdyCostPutCnt
+  // （客户端 _updateShelf 同口径）；额度用完再上架恒回 2613，先判定不盲发。
+  const SALE_MAX = [0, 1, 2, 2, 2, 2, 3, 3, 3, 2];
+  const todayRemain = shelfIds.reduce((n, id) => n + (SALE_MAX[id] || 0), 0)
+    - Number(market["4"] ?? 0) + Number(market["5"] ?? 0) - Number(market["6"] ?? 0);
+  log(`[花市] 货架 ${shelfIds.length}：占用 ${used.length} / 空闲 ${free.length}，今日可上架 ${todayRemain} 次`);
 
   // 1) 自动解锁货架
   if (conf.auto_unlock_shelf && !shelfIds.length) {
@@ -1778,13 +1802,21 @@ registerModule("flowerMarketFull", "花市", async ({ session, log, signal, opts
   if (conf.auto_put && free.length
     && require("./runstate").throttled(`marketPutFail:${account?.id || ""}`, 60 * 60 * 1000)) {
     log("[花市] 上架失败退避中（1 小时内不再试），跳过上架");
+  } else if (conf.auto_put && free.length && todayRemain <= 0) {
+    log("[花市] 今日上架额度已用完（再上架回 2613），明日再上");
   } else if (conf.auto_put && free.length) {
     const bag = gs.bagOf(session);
-    const pool = flowers.filter(flowers.fromBag(bag), {
+    let pool = flowers.filter(flowers.fromBag(bag), {
       qualityFilter: conf.target_qualities,
       flowerIds: conf.target_flower_ids,
       excludeIds: conf.exclude_flower_ids,
     });
+    if (conf.only_cultivated) {
+      const cm = gs.totMap(gs.block(session, 101));
+      const cultivated = new Set(Object.values(cm)
+        .filter((v) => Number(v?.["4"]) === 2).map((v) => Number(v?.["1"])).filter(Boolean));
+      if (cultivated.size) pool = pool.filter((f) => cultivated.has(f.flower_id));
+    }
     if (!pool.length) {
       log("[花市] 花种池为空（品质/花朵筛选后无可用），跳过上架");
     } else {
@@ -1798,14 +1830,17 @@ registerModule("flowerMarketFull", "花市", async ({ session, log, signal, opts
         if (signal?.aborted) return;
         if (!free.length) break;
         if (maxPut > 0 && put >= maxPut) break;
-        const sid = free.shift();
+        // 真实 op 是 putFlowerBatch{shelfIds[],flowerId,count,priceIdx,password}
+        // （count 为每架数量）；旧 putFlower{shelfId} 不存在，恒回 2613。
+        // password 非空按架扣元宝指定购买费，配置为空才免费上架。
         const cnt = Math.min(perCount, f.count);
-        const v = await step(session, log, "flowerMarket.putFlower",
-          { shelfId: sid, flowerId: f.flower_id, count: cnt, priceIdx, password: conf.password || "" },
-          `[花市] 上架 ${f.name}×${cnt} → 架${sid}`);
-        if (v && Object.keys(v).length) put++;
+        const shelfIds = free.splice(0, Math.max(1, Math.min(free.length, todayRemain - put, Math.floor(f.count / cnt))));
+        const v = await step(session, log, "flowerMarket.putFlowerBatch",
+          { shelfIds, flowerId: f.flower_id, count: cnt, priceIdx, password: conf.password || "" },
+          `[花市] 上架 ${f.name}×${cnt} → 架${shelfIds.join(",")}`);
+        if (v && Object.keys(v).length) put += shelfIds.length;
         else {
-          // 上架被拒（实查 code=2613，24h 约 230 次）：货架状态来自登录
+          // 上架被拒：货架状态来自登录
           // 快照可能已过期，继续对剩余货架逐个试只会连环失败。本轮停上架，
           // 1 小时后再探（期间货架售出/状态刷新后可恢复）。
           require("./runstate").mark(`marketPutFail:${account?.id || ""}`);
@@ -2166,9 +2201,20 @@ registerModule("residentOrders", "居民订单", async ({ session, log, signal, 
   for (const boxId of boxIds) {
     if (signal?.aborted || done >= limit) break;
     const order = orderMap[String(boxId)] || {};
-    const flowerId = Number(order?.["0"] ?? order?.["1"] ?? 0);
+    // IFlowerOrder{npcId:0,dialogId:1,flowers:2,isVideo:3,cdTime:4}
+    const flowerId = Number(Array.isArray(order?.["2"]) ? order["2"][0]?.[0] : 0);
     if (qf.length && flowerId && !qf.includes(flowers.quality(flowerId))) {
       log(`[居民订单] 跳过 ${boxId}（品质不符）`);
+      continue;
+    }
+    // 视频订单（实测 5/6 槽 isVideo=1 且无 flowers）：客户端 UT.share(5,{opType:1,id:boxId})，
+    // 每日 5 次，不耗花直接完成；普通 finishOrder 对视频单只会失败/操作频繁。
+    if (Number(order?.["3"]) === 1) {
+      if (shareRecvCnt(session, 5) >= 5) { log(`[居民订单] 视频单 ${boxId} 今日 share5 已满 5/5，跳过`); continue; }
+      const v = await step(session, log, "usr.share", { shareId: 5, ext: { opType: 1, id: boxId } },
+        `[居民订单] 视频交单 ${boxId}（share5 ${shareRecvCnt(session, 5) + 1}/5）`);
+      if (v && Object.keys(v).length) { done++; frequentStreak = 0; }
+      await sleep(Math.max(stepDelay(opts), 1500));
       continue;
     }
     const v = await step(session, log, "orderFlower.finishOrder", { boxId }, `[居民订单] 交单 ${boxId}`);
@@ -2206,11 +2252,21 @@ registerModule("satinOrders", "绸缎订单", async ({ session, log, signal, opt
   const conf = cfg?.satin_orders || {};
   if (!orderGuard(conf, log, "绸缎订单")) return;
   const limit = Math.max(1, Number(conf.satin_finish_limit ?? 120) || 120);
+  await step(session, log, "orderFlower.enter", {}, "[绸缎订单] 看板");
   let done = 0;
   while (done < limit && !signal?.aborted) {
-    const v = await step(session, log, "orderFlower.finishSatinOrder", {}, `[绸缎订单] 交单 ${done + 1}`);
-    if (!v || !Object.keys(v).length) break;
-    done++;
+    // ISatinOrder{flowers:0,isVideo:4,cdTime:6}：视频单走 share19（每日5次，不耗花）
+    const order = gs.block(session, 105)?.["0"]?.["6"] || {};
+    if (Number(order["4"]) === 1 && shareRecvCnt(session, 19) < 5) {
+      const v = await step(session, log, "usr.share", { shareId: 19, ext: { opType: 1 } },
+        `[绸缎订单] 视频交单（share19 ${shareRecvCnt(session, 19) + 1}/5）`);
+      if (!v || !Object.keys(v).length) break;
+      done++;
+    } else {
+      const v = await step(session, log, "orderFlower.finishSatinOrder", {}, `[绸缎订单] 交单 ${done + 1}`);
+      if (!v || !Object.keys(v).length) break;
+      done++;
+    }
     await sleep(stepDelay(opts));
   }
   log(`[绸缎订单] 本轮 ${done} 单（上限 ${limit}）`);
@@ -2221,11 +2277,21 @@ registerModule("decorateOrders", "建材订单", async ({ session, log, signal, 
   const conf = cfg?.decorate_orders || {};
   if (!orderGuard(conf, log, "建材订单")) return;
   const limit = Math.max(1, Number(conf.decorate_finish_limit ?? 120) || 120);
+  await step(session, log, "orderFlower.enter", {}, "[建材订单] 看板");
   let done = 0;
   while (done < limit && !signal?.aborted) {
-    const v = await step(session, log, "orderFlower.finishDecorateOrder", {}, `[建材订单] 交单 ${done + 1}`);
-    if (!v || !Object.keys(v).length) break;
-    done++;
+    // ICommonOrder{flowers:0,isVideo:4,cdTime:6}：视频单走 share34（每日5次，不耗花）
+    const order = gs.block(session, 105)?.["0"]?.["7"] || {};
+    if (Number(order["4"]) === 1 && shareRecvCnt(session, 34) < 5) {
+      const v = await step(session, log, "usr.share", { shareId: 34, ext: { opType: 1 } },
+        `[建材订单] 视频交单（share34 ${shareRecvCnt(session, 34) + 1}/5）`);
+      if (!v || !Object.keys(v).length) break;
+      done++;
+    } else {
+      const v = await step(session, log, "orderFlower.finishDecorateOrder", {}, `[建材订单] 交单 ${done + 1}`);
+      if (!v || !Object.keys(v).length) break;
+      done++;
+    }
     await sleep(stepDelay(opts));
   }
   log(`[建材订单] 本轮 ${done} 单（上限 ${limit}）`);
@@ -2268,6 +2334,26 @@ registerModule("customerOrders", "顾客订单", async ({ session, log, signal, 
   if (conf.cultivable_only) {
     targets = npcIds.filter((id) => canServe(map[String(id)] || {}));
     log(`[顾客订单] 可交付筛选后 ${targets.length}/${npcIds.length}（成品/配方材料）`);
+    // 不可交付单若只过滤不拒绝，会永久占住到访位、新单不再生成（一号卡死实测）。
+    // auto_reject 开时直接拒绝并生成新单；guestNpcIdList 传当前到访列表。
+    const stuck = npcIds.filter((id) => !targets.includes(id));
+    if (conf.auto_reject && stuck.length) {
+      for (const npcId of stuck) {
+        if (signal?.aborted) return;
+        await step(session, log, "orderCustomer.rejectOrder",
+          { npcId, guestNpcIdList: npcIds }, `[顾客订单] 拒绝不可交付 ${npcId}`);
+        await sleep(stepDelay(opts));
+      }
+      const gen = await step(session, log, "orderCustomer.genOrder",
+        { guestNpcIdList: targets }, "[顾客订单] 生成新单");
+      const fresh = orderMapOf(gen) || orderMapOf(session.loginData) || {};
+      const freshIds = gs.numKeys(fresh).filter((id) => !targets.includes(id));
+      for (const id of freshIds) {
+        map[String(id)] = fresh[String(id)];
+        if (canServe(fresh[String(id)] || {})) targets.push(id);
+      }
+      if (freshIds.length) log(`[顾客订单] 新生成 ${freshIds.length} 个，可交付合计 ${targets.length}`);
+    }
   }
 
   const limit = Math.max(1, Number(conf.daily_finish_limit ?? 20) || 20);
@@ -2799,7 +2885,9 @@ registerModule("waterDropsFull", "水滴", async ({ session, log, signal, opts, 
         const current = new Date();
         const minute = current.getHours() * 60 + current.getMinutes();
         if (minute < from * 60 || minute >= until * 60) {
-          // 时窗外错过补领：share13 今日 recvCnt<3 时发补领（id=档位下标）
+          // 窗口未开始（minute<from）不可补领，服务端回 freeWater_tips2 且可能占额度；
+          // 只在窗口已结束（minute>=until）错过时补领 share13（id=档位下标）
+          if (minute < from * 60) continue;
           const cnt13 = Math.max(shareRecvCnt(session, 13), share13Floor);
           if (cnt13 < 3 && !(threshold > 0 && gs.bagCount(session, 7) >= threshold)) {
             const v = await step(session, log, "usr.share", { shareId: 13, ext: { opType: 1, id: idx } },
@@ -2824,14 +2912,22 @@ registerModule("waterDropsFull", "水滴", async ({ session, log, signal, opts, 
   }
 });
 
-// 闺蜜/挚友（块 139 IBestieTot）
+// 闺蜜/挚友（块 139 IBestieTot{bestie:0{slotCnt:1,bestieCnt:4},bestieList:1,applyList:2}）
+// c_bestie：槽1免费，槽2解锁 [1,100]、槽3-5 [1,200] 元宝——unlockSlot 是付费，永不自动发。
+// 只做免费部分：有空槽时同意待处理申请（applyList 行 applyUid=字段0）。
 registerModule("bestie", "挚友", async ({ session, log, signal, opts }) => {
-  const enter = await step(session, log, "bestie.enter", {}, "[挚友] 看板");
-  await step(session, log, "bestie.unlockSlot", {}, "[挚友] 解锁位");
-  const applies = enter ? gs.pickUids(enter?.["139"]) : [];
-  for (const uid of applies.slice(0, 10)) {
-    if (signal?.aborted) return;
-    await step(session, log, "bestie.handleApply", { applyUid: uid, accept: 1 }, `[挚友] 同意 ${uid}`);
+  await step(session, log, "bestie.enter", {}, "[挚友] 看板");
+  const tot = gs.block(session, 139) || {};
+  const slotCnt = Number(tot["0"]?.["1"] ?? 1);
+  const relations = Array.isArray(tot["1"]) ? tot["1"] : [];
+  const applies = (Array.isArray(tot["2"]) ? tot["2"] : [])
+    .map((a) => Number(a?.["0"] ?? 0)).filter((u) => u > 0);
+  log(`[挚友] 槽位 ${relations.length}/${slotCnt}，待处理申请 ${applies.length} 个（解锁槽位付费，不自动解锁）`);
+  let free = slotCnt - relations.length;
+  for (const uid of applies) {
+    if (signal?.aborted || free <= 0) break;
+    const v = await step(session, log, "bestie.handleApply", { applyUid: uid, accept: 1 }, "[挚友] 同意申请");
+    if (v && Object.keys(v).length) free--;
     await sleep(stepDelay(opts));
   }
 });
@@ -3298,58 +3394,45 @@ registerModule("guildShare", "公会分享", async ({ session, log, signal, opts
     }
   }
 
-  // 3) 收取（share_take）：指定成员优先
+  // 3) 收取（share_take）：回包 25.108 = otherMbFmlShare[]，每行
+  // IFmlFlowerShare{uid:0,slotMap:1{[slotId]:{flowerId:0,shareNum:1,takeNum:2}}}。
+  // 旧实现拿自己槽位 slotIds 对每个成员逐个 take，且成员 uid 靠全树猜；
+  // 改为按成员真实占用槽位收取，每日上限 $takeMax=4（tdyTakeCnt 为今日已收）。
   if (conf.share_take !== false) {
-    const targets = (conf.take_member_targets || []).map(Number).filter(Boolean);
-    let dsts = targets.length ? targets : [dstUid].filter(Boolean);
-    if (!dsts.length) {
-      const list = await step(session, log, "fmlFlowerShare.getFmlOtherShareList", {}, "[分享] 成员分享列表");
-      // 回包是 DS 数字键结构（无 "uid" 字段名，idsFromObjects 恒空）：成员 uid 或在
-      // map 的键上（{[uid]:IFmlFlowerShare}），或在对象字段0（IFmlFlowerShare{uid:0,slotMap:1}）。
-      const me = gs.myGameUid(session);
-      const found = [];
-      const walkShare = (o, d) => {
-        if (!o || typeof o !== "object" || d > 6) return;
-        if (Array.isArray(o)) { for (const x of o) walkShare(x, d + 1); return; }
-        for (const [k, v] of Object.entries(o)) {
-          const kn = Number(k);
-          if (kn > 1e10 && v && typeof v === "object") found.push(kn);
-          if (v && typeof v === "object" && !Array.isArray(v)) {
-            const uid0 = Number(v["0"] ?? 0);
-            if (uid0 > 1e10 && v["1"] && typeof v["1"] === "object") found.push(uid0);
-          }
-          walkShare(v, d + 1);
-        }
-      };
-      walkShare(list, 0);
-      // 兜底：相邻模块的 DS 大数 uid 提取（friendAccept/bestie 同款）
-      if (!found.length) found.push(...gs.pickUids(list));
-      dsts = [...new Set(found.map(Number).filter((u) => u > 1e10 && u !== me))].slice(0, 10);
-      if (!dsts.length && list && Object.keys(list).length) {
-        const rs = require("./runstate");
-        const keyLogKey = `guildShareListKeys:${account?.id || ""}`;
-        if (!rs.throttled(keyLogKey, 60 * 60 * 1000)) {
-          rs.mark(keyLogKey);
-          const maskKey = (k) => (Number(k) > 1e10 ? "<uid>" : k);
-          const shape = Object.entries(list).slice(0, 8).map(([k, v]) =>
-            `${maskKey(k)}:${Array.isArray(v) ? `arr${v.length}`
-              : v && typeof v === "object" ? `{${Object.keys(v).slice(0, 8).map(maskKey).join(",")}}`
-              : typeof v}`).join(" ");
-          log(`[分享] 成员列表未提取到 uid，回包结构 ${shape}（1 小时内只记一次）`);
-        }
-      }
-    }
-    for (const dst of dsts) {
-      if (signal?.aborted) return;
-      if (!dst) continue;
-      for (const slotId of slotIds) {
-        if (signal?.aborted) return;
-        await step(session, log, "fmlFlowerShare.take", { dstUid: dst, slotId }, `[分享] 收取 ${dst}#${slotId}`);
+    const list = await step(session, log, "fmlFlowerShare.getFmlOtherShareList", {}, "[分享] 成员分享列表");
+    const members = gs.block(session, 25)?.["108"] || list?.["25"]?.["108"] || [];
+    const me = gs.myGameUid(session);
+    const targets = new Set((conf.take_member_targets || []).map(Number).filter(Boolean));
+    const todayStart = Math.floor((Date.now() + 8 * 3600000) / 86400000) * 86400000 - 8 * 3600000;
+    const tdyTake = Number(share["3"] ?? 0) >= todayStart ? Number(share["2"] ?? 0) : 0;
+    let remain = Math.max(0, 4 - tdyTake);
+    let taken = 0;
+    const rows = (Array.isArray(members) ? members : [])
+      .map((m) => ({ uid: Number(m?.["0"] ?? 0), slots: m?.["1"] || {} }))
+      .filter((m) => m.uid > 0 && m.uid !== me && (!targets.size || targets.has(m.uid)));
+    log(`[分享] 成员 ${rows.length} 个，今日已收 ${tdyTake}/4`);
+    for (const m of rows) {
+      if (signal?.aborted || remain <= 0) break;
+      for (const slotId of gs.numKeys(m.slots)) {
+        if (signal?.aborted || remain <= 0) break;
+        const slot = m.slots[String(slotId)] || {};
+        if (!Number(slot["0"]) || Number(slot["2"] ?? 0) >= Number(slot["1"] ?? 0)) continue;
+        const v = await step(session, log, "fmlFlowerShare.take",
+          { dstUid: m.uid, slotId }, `[分享] 收取成员位${slotId}（花 ${slot["0"]}）`);
+        if (v && Object.keys(v).length) { taken++; remain--; }
         await sleep(Math.min(stepDelay(opts), 900));
       }
     }
-    await step(session, log, "fmlFlowerShare.recvRwd", { slotIds }, "[分享] 领奖");
-    await sleep(stepDelay(opts));
+    if (taken) log(`[分享] 本轮收取 ${taken} 次`);
+    // 自己分享位的隔日奖励：槽位 shareStartTime 非今日才 recvRwd
+    const giftSlots = slotIds.filter((id) => {
+      const st = Number(slotMap[String(id)]?.["3"] ?? 0);
+      return Number(slotMap[String(id)]?.["0"]) > 0 && st > 0 && st < todayStart;
+    });
+    if (giftSlots.length) {
+      await step(session, log, "fmlFlowerShare.recvRwd", { slotIds: giftSlots }, "[分享] 领隔日奖");
+      await sleep(stepDelay(opts));
+    }
   }
 });
 
@@ -3466,154 +3549,80 @@ registerModule("guildRace", "公会竞赛", async ({ session, log, signal, opts,
   const delay = stepDelay(opts);
 
   await step(session, log, "fmlRace.enter", {}, "[竞赛] 看板");
-
-  // 1) 宝箱 / 批次刷新
   if (conf.race_box) {
     await step(session, log, "fmlRace.refreshFmlRaceBox", {}, "[竞赛] 刷新宝箱");
     await sleep(delay);
   }
-  if (conf.race_auto_refresh) {
-    if (conf.race_refresh_use_ad) log("[竞赛] 刷新优先用广告次数");
-    const ybIdx = Number(conf.race_refresh_yuanbao_idx ?? 0);
-    const ybMax = Number(conf.race_refresh_yuanbao_max ?? 0);
-    const ybLimit = Number(conf.race_refresh_yuanbao_limit ?? 0);
-    const ybKeep = Number(conf.race_refresh_yuanbao_keep ?? 0);
-    const yuanbao = Number(gs.resOf(session)["5"] ?? 0);
-    if (ybIdx > 0) log(`[竞赛] 元宝刷新档位 ${ybIdx}，单次上限 ${ybMax}，总上限 ${ybLimit}，保留 ${ybKeep}`);
-    if (ybKeep > 0 && yuanbao <= ybKeep) {
-      log(`[竞赛] 元宝 ${yuanbao} 已低于保留线 ${ybKeep}，不刷新`);
-    } else {
-      await step(session, log, "fmlRace.refreshFmlRaceBatch", {}, "[竞赛] 刷新批次");
-      await sleep(delay);
-    }
-  }
-
-  // 2) 取任务表
   await step(session, log, "fmlRace.getTaskList", {}, "[竞赛] 任务列表");
-  let tasks = raceTasks(session);
-  if (!tasks.length) { log("[竞赛] 没有进行中的竞赛任务"); return; }
-  log(`[竞赛] 任务 ${tasks.length} 个（接单模式 ${conf.take_mode || "all"}）`);
 
-  // 3) 按分数/花朵规则删除不合格任务
-  const blackFlowers = new Set((conf.race_delete_flower_ids || []).map(Number).filter(Boolean));
-  const sMin = Number(conf.race_delete_score_min ?? 0);
-  const sMax = Number(conf.race_delete_score_max ?? 0);
-  const delFrom = String(conf.race_delete_time_start || "");
-  const inDelWindow = delFrom ? gs.inTimeRange(delFrom, "", new Date()) : true;
+  // 任务表 25.114 = fmlRaceTaskList[] IFmlRaceTask{msId:0,gridId:1,taskId:4,
+  // param:6,targetCnt:7,finishCnt:8,score:10,uid:12,isUpgrade:14}。
+  // uid=0 未接、=自己已接、=他人已被接。旧实现只读 110 的历史 takeTask，
+  // 永远接不到新任务（账号2日志恒「任务2个→升级跳过：没有接取任务」）。
+  const me = gs.myGameUid(session);
+  const list = (gs.block(session, 25)?.["114"] || [])
+    .filter((t) => t && typeof t === "object")
+    .map((t) => ({
+      msId: Number(t["0"]), gridId: Number(t["1"]), taskId: Number(t["4"]),
+      param: Array.isArray(t["6"]) ? t["6"].map(Number) : [],
+      target: Number(t["7"] ?? 0), done: Number(t["8"] ?? 0),
+      score: Number(t["10"] ?? 0), uid: Number(t["12"] ?? 0),
+    }))
+    .filter((t) => t.msId > 0);
+  let mine = list.filter((t) => me && t.uid === me);
+  const available = list.filter((t) => !t.uid);
+  log(`[竞赛] 任务表 ${list.length} 个：已接 ${mine.length}，可接 ${available.length}`);
 
-  if (conf.race_delete_low_score && inDelWindow) {
-    for (const t of tasks) {
-      if (signal?.aborted) return;
-      const v = raceScoreVerdict(conf, t.taskId);
-      const tooLow = (sMin > 0 && v.score < sMin) || (sMax > 0 && v.score > sMax);
-      const badFlower = blackFlowers.has(t.taskId);
-      const badBucket =
-        (v.bucket === "origin_gold" && conf.race_keep_origin_gold === false) ||
-        (v.bucket === "self_upgraded" && conf.race_keep_upgraded === false);
-      if (!v.ok || tooLow || badFlower || badBucket) {
-        await step(session, log, "fmlRace.delTask", { taskMsId: t.taskMsId },
-          `[竞赛] 删任务 ${t.taskMsId}（花 ${t.taskId} 分 ${v.score} 档 ${v.bucket}）`);
-        await sleep(delay);
-      }
-    }
-    tasks = raceTasks(session);
-  }
-  if (conf.race_delete_vip_shop) log("[竞赛] 已开启：不接 VIP 商店来源的任务");
-  if (conf.race_refresh_stop_origin_gold_score > 0) {
-    log(`[竞赛] 出现原生金花且分数≥${conf.race_refresh_stop_origin_gold_score} 时停止刷新`);
-  }
-  if ((conf.race_refresh_give_up_upgrade_flower_ids || []).length) {
-    log(`[竞赛] 刷新时放弃已升级花 ${conf.race_refresh_give_up_upgrade_flower_ids.join("/")}`);
-  }
-
-  // 4) 接任务：按 take_mode / 优先级 / 成员目标筛选
-  if (conf.race_auto_take || conf.race_auto_do_task) {
-    const maxTasks = Math.max(1, Number(conf.race_buy_task_max ?? 1) || 1);
-    const takeIds = new Set((conf.take_flower_ids || []).map(Number).filter(Boolean));
-    const takeQf = (conf.take_quality_filter || []).map(Number).filter(Boolean);
-    const upgradeUids = new Set((conf.race_upgrade_uids || []).map(Number).filter(Boolean));
-    if (upgradeUids.size) log(`[竞赛] 指定升级成员 ${[...upgradeUids].join("/")}`);
-    // 优先级：race_priority 的键顺序决定先做哪类（vip_shop 优先等）
-    const prioKeys = Object.keys(conf.race_priority || {}).filter((k) => conf.race_priority[k]);
-    if (prioKeys.length) log(`[竞赛] 任务优先级 ${prioKeys.join(" > ")}`);
-
-    let taken = 0;
-    for (const t of tasks) {
-      if (signal?.aborted || taken >= maxTasks) break;
-      if (conf.race_avoid_in_progress && t.done > 0 && t.done < t.target) continue;
-      if (takeIds.size && !takeIds.has(t.taskId)) continue;
-      if (takeQf.length && !takeQf.includes(flowers.quality(t.taskId))) continue;
-      if (!raceScoreVerdict(conf, t.taskId).ok) continue;
-      await step(session, log, "fmlRace.takeTask", { taskMsId: t.taskMsId }, `[竞赛] 接 ${t.taskMsId}`);
-      taken++;
-      await sleep(Math.max(300, Number(conf.race_take_delay ?? 1500)));
-    }
-    tasks = raceTasks(session);
-  }
-
-  // 5) 完成任务
+  // 已接任务达标先完成
   if (conf.race_auto_finish !== false) {
-    for (const t of tasks) {
+    for (const t of mine) {
       if (signal?.aborted) return;
-      if (t.target > 0 && t.done < t.target) continue;
-      await step(session, log, "fmlRace.finishTask", { taskMsId: t.taskMsId },
-        `[竞赛] 完成 ${t.taskMsId}（${t.done}/${t.target}）`);
-      await sleep(delay);
-    }
-  }
-
-  // 6) 升级任务（race_auto_upgrade）
-  if (conf.race_auto_upgrade) {
-    const giveUpMode = String(conf.race_upgrade_give_up_mode || "all");
-    const keepIds = new Set((conf.race_upgrade_give_up_flower_ids || []).map(Number).filter(Boolean));
-    for (let i = 0; i < Math.max(1, Number(conf.race_buy_task_max ?? 1)); i++) {
-      if (signal?.aborted) return;
-      const v = await step(session, log, "fmlRace.upgradeTask", {}, `[竞赛] 升级任务 ${i + 1}`);
-      if (!v || !Object.keys(v).length) break;
-      await sleep(delay);
-    }
-    if (conf.race_upgrade_give_up) {
-      for (const t of raceTasks(session)) {
-        if (signal?.aborted) return;
-        if (giveUpMode !== "all" && keepIds.size && keepIds.has(t.taskId)) continue;
-        await step(session, log, "fmlRace.giveUpTask", {}, `[竞赛] 升级后放弃 ${t.taskMsId}`);
-        await sleep(delay);
+      if (t.target > 0 && t.done < t.target) {
+        log(`[竞赛] 已接任务位${t.gridId} 进度 ${t.done}/${t.target}（分 ${t.score}），等进度`);
+        continue;
       }
+      await step(session, log, "fmlRace.finishTask", { taskMsId: t.msId },
+        `[竞赛] 完成位${t.gridId}（${t.done}/${t.target}，分 ${t.score}）`);
+      await sleep(delay);
+    }
+    mine = list.filter((t) => me && t.uid === me && t.done < t.target);
+  }
+
+  // 接新任务：无进行中任务时，按分数从高到低挑可接的（避开他人已做一半的）
+  if ((conf.race_auto_take || conf.race_auto_do_task) && !mine.length && available.length) {
+    const takeIds = new Set((conf.take_flower_ids || []).map(Number).filter(Boolean));
+    const candidates = available
+      .filter((t) => !(conf.race_avoid_in_progress && t.done > 0))
+      .filter((t) => !takeIds.size || t.param.some((id) => takeIds.has(id)))
+      .sort((a, b) => b.score - a.score);
+    const pick = candidates[0];
+    if (pick) {
+      const v = await step(session, log, "fmlRace.takeTask", { taskMsId: pick.msId },
+        `[竞赛] 接位${pick.gridId}（分 ${pick.score}，目标 ${pick.target}）`);
+      if (v && Object.keys(v).length) mine = [pick];
+      await sleep(Math.max(300, Number(conf.race_take_delay ?? 1500)));
+    } else {
+      log("[竞赛] 可接任务均被筛选条件排除，本轮不接");
     }
   }
 
-  // 7) 买任务次数
-  if (conf.race_auto_buy_task) {
-    const n = Math.max(1, Number(conf.race_buy_task_max ?? 1));
-    await step(session, log, "fmlRace.buyTaskNum", { num: n }, `[竞赛] 买任务次数 ×${n}`);
+  // 升级任务花元宝（客户端 checkItemEnough(1,price)）：默认永不自动升级，
+  // 仅 race_auto_upgrade 与 race_upgrade_paid 双开才执行。
+  if (conf.race_auto_upgrade && conf.race_upgrade_paid === true && mine.length) {
+    await step(session, log, "fmlRace.upgradeTask", {}, "[竞赛] 升级任务（付费已显式开启）");
+    await sleep(delay);
+  } else if (conf.race_auto_upgrade) {
+    log("[竞赛] 升级任务需花元宝，未显式开启付费升级，跳过");
+  }
+
+  // 视频刷新 share18（每日8次）：仅 race_auto_refresh+race_refresh_use_ad 且无已接任务时，
+  // 刷新一轮任务表；refreshTask{idx} 是元宝刷新，不自动发。
+  if (conf.race_auto_refresh && conf.race_refresh_use_ad && !mine.length
+    && shareRecvCnt(session, 18) < 8) {
+    await step(session, log, "usr.share", { shareId: 18, ext: { opType: 1 } },
+      `[竞赛] 视频刷新 share18（今日 ${shareRecvCnt(session, 18) + 1}/8）`);
     await sleep(delay);
   }
-
-  // 8) 刷新任务位（广告优先，其次元宝档位）
-  if (conf.race_auto_refresh && conf.race_refresh_use_ad) {
-    for (let idx = 1; idx <= Math.max(1, Number(conf.race_refresh_yuanbao_limit ?? 1)); idx++) {
-      if (signal?.aborted) return;
-      const v = await step(session, log, "fmlRace.refreshTask", { idx }, `[竞赛] 刷新任务位 ${idx}`);
-      if (!v || !Object.keys(v).length) break;
-      await sleep(delay);
-    }
-  }
-
-  // 9) 速度卡（race_use_speed_card）：只对任务花用，清掉非任务花的加速
-  if (conf.race_use_speed_card) {
-    const taskFlowers = new Set(raceTasks(session).map((t) => t.taskId));
-    const lands = gs.classifyLands(gs.landMapOf(gs.block(session, 100)));
-    const growing = lands.growing.filter((x) => taskFlowers.has(x.flowerId));
-    if (growing.length) {
-      const v = await step(session, log, "usrLand.speedUpBatch",
-        { landIds: growing.map((x) => x.landId) }, `[竞赛] 加速任务花 ${growing.length} 块`);
-      if (v && Object.keys(v).length) await sleep(delay);
-    }
-    if (conf.race_speed_card_clear_non_task) {
-      log(`[竞赛] 已开启「清除非任务花加速」，非任务花 ${lands.growing.length - growing.length} 块不加速`);
-    }
-  }
-
   log("[竞赛] 本轮结束");
 });
 

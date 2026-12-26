@@ -346,6 +346,68 @@ async function run() {
       },
     }, cfg: { script_modules: { water_bucket: false, free_water: true } } }), (e) => e.code === code);
   }
+  // --- 2026-12-26 在线探针补全回归 ---
+  const mk = (loginData, handler) => ({ loginData, async send(op, body) {
+    calls.push({ op, body });
+    return handler ? handler(op, body, this) : { 1: {} };
+  } });
+  // 居民视频订单 share5 + 普通单 finishOrder
+  calls.length = 0;
+  await engine.getModule("residentOrders").run({ ...ctx, session: mk({
+    105: { 0: { 1: { 1: { 0: 8, 3: 1 }, 2: { 0: 1, 2: [[23001, 5]], 3: 0 } } } },
+    31: { 0: {} },
+  }), cfg: { resident_orders: {} } });
+  assert(calls.some((c) => c.op === "usr.share" && c.body.shareId === 5 && c.body.ext.id === 1), "视频居民单应走 share5{id:boxId}");
+  assert(calls.some((c) => c.op === "orderFlower.finishOrder" && c.body.boxId === 2), "普通居民单应 finishOrder");
+  // 花市批量上架 putFlowerBatch
+  calls.length = 0;
+  await engine.getModule("flowerMarketFull").run({ ...ctx, account: { id: 99 }, session: mk({
+    127: { 1: { 1: { 1: {}, 2: {}, 3: {} } } },
+    7: { 0: { 32: { 23001: 100 } } },
+    101: { 0: { 23001: { 1: 23001, 4: 2 } } },
+  }), cfg: { flower_market: { auto_put: true, put_count: 25, price_strategy: "medium", only_cultivated: false } } });
+  const put = calls.find((c) => c.op === "flowerMarket.putFlowerBatch");
+  assert(put && put.body.shelfIds.length === 3 && put.body.count === 25 && put.body.password === "", "花市应 putFlowerBatch 批量上架空密码");
+  assert(!calls.some((c) => c.op === "flowerMarket.putFlower"), "不得再发不存在的 putFlower");
+  // 顾客不可交付单拒绝+生成
+  calls.length = 0;
+  await engine.getModule("customerOrders").run({ ...ctx, session: mk({
+    109: { 0: { 1: { 6: { 1: 302525, 2: 2 } } } },
+    7: { 0: { 32: {} } },
+  }, (op) => op === "orderCustomer.genOrder" ? { 109: { 0: { 1: { 7: { 1: 300101, 2: 1 } } } } } : { 1: {} }),
+    cfg: { customer_orders: { auto_reject: true, cultivable_only: true } } });
+  assert(calls.some((c) => c.op === "orderCustomer.rejectOrder" && c.body.npcId === 6), "不可交付顾客单应拒绝解卡");
+  assert(calls.some((c) => c.op === "orderCustomer.genOrder"), "拒绝后应生成新单");
+  // 公会竞赛接可接任务、不付费升级
+  calls.length = 0;
+  await engine.getModule("guildRace").run({ ...ctx, session: mk({
+    7: { 0: { 0: 10000000000009 } },
+    25: { 114: [
+      { 0: 111, 1: 1, 4: 4023, 6: [], 7: 60, 8: 32, 10: 24, 12: 10000000000001 },
+      { 0: 222, 1: 2, 4: 4010, 6: [23001], 7: 280, 8: 0, 10: 23, 12: 0 },
+      { 0: 333, 1: 3, 4: 4012, 6: [23002], 7: 300, 8: 0, 10: 28, 12: 0 },
+    ] },
+  }), cfg: { guild: { race_auto_take: true, race_auto_upgrade: true, race_avoid_in_progress: true } } });
+  assert(calls.some((c) => c.op === "fmlRace.takeTask" && c.body.taskMsId === 333), "竞赛应接分数最高的可接任务");
+  assert(!calls.some((c) => c.op === "fmlRace.upgradeTask"), "竞赛升级花元宝不得自动发");
+  // 公会分享按成员槽位收取
+  calls.length = 0;
+  await engine.getModule("guildShare").run({ ...ctx, account: { id: 99 }, session: mk({
+    7: { 0: { 0: 10000000000009, 32: {} } },
+    25: { 107: { 1: { 1: { 0: 23001, 1: 180, 2: 0, 3: Date.now() } }, 2: 0 },
+      108: [{ 0: 10000000000001, 1: { 1: { 0: 23002, 1: 180, 2: 45 }, 2: { 0: 23003, 1: 180, 2: 180 } } }] },
+    101: { 0: {} },
+  }), cfg: { guild: { share_auto: false, share_take: true } } });
+  const takes = calls.filter((c) => c.op === "fmlFlowerShare.take");
+  assert(takes.length === 1 && takes[0].body.slotId === 1, "公会分享只收未满的成员槽位");
+  // 挚友不解锁付费槽
+  calls.length = 0;
+  await engine.getModule("bestie").run({ ...ctx, session: mk({
+    139: { 0: { 1: 1, 4: 0 }, 1: [], 2: [{ 0: 10000000000001 }] },
+  }) });
+  assert(calls.some((c) => c.op === "bestie.handleApply"), "挚友有空槽应同意申请");
+  assert(!calls.some((c) => c.op === "bestie.unlockSlot"), "挚友 unlockSlot 付费不得自动发");
+
   process.stdout.write("PASS: real zoo schema, miniGame type, guild land schema/filter, market names, flower art inventory, water schemas/thresholds, court guards, pearl hire shop/tier guards, control errors\n");
 }
 

@@ -420,7 +420,11 @@ registerModule("shareReward", "分享奖励", async ({ session, log, signal, opt
     .filter(([, v]) => v && typeof v === "object" && Number(v["4"] ?? 0) === 1)
     .map(([k, v]) => Number(v["1"] ?? k))
     .filter((n) => Number.isFinite(n) && n > 0))].slice(0, 5);
-  if (!flowerIds.length) { log("[shareReward] 无培育中的花（status=1），跳过分享"); return; }
+  if (!flowerIds.length) {
+    log("[shareReward] 无培育中的花（status=1），跳过培育分享");
+    await levelShare(session, log, signal, opts);
+    return;
+  }
   for (const flowerId of flowerIds) {
     if (signal?.aborted) return;
     const v = await step(session, log, "usr.share",
@@ -428,7 +432,29 @@ registerModule("shareReward", "分享奖励", async ({ session, log, signal, opt
     if (!v) break; // 被拒（多半今日已分享）就停，不逐朵刷失败
     await sleep(stepDelay(opts));
   }
+  await levelShare(session, log, signal, opts);
 });
+
+/** 等级分享 share4：客户端升级弹窗 UT.share(4,{opType:2,id:lvl})，
+ * 奖水滴5+元宝5+金币1000，每等级一生一次；已领等级表在块 7.0.100。
+ * 实测账号1 id=43 成功回奖且 100 表追加 43。补领所有未领等级（每轮上限10）。 */
+async function levelShare(session, log, signal, opts) {
+  // 等级只认块 7.0.34（166[62] 实测不是本号等级，曾误读 53 导致越级补领被拒）
+  const lvl = Number(session.loginData?.["7"]?.["0"]?.["34"] ?? 0);
+  if (!lvl) return;
+  const claimed = new Set((session.loginData?.["7"]?.["0"]?.["100"] || []).map(Number));
+  const missing = [];
+  for (let i = 1; i <= lvl; i++) if (!claimed.has(i)) missing.push(i);
+  if (!missing.length) return;
+  log(`[shareReward] 等级分享未领 ${missing.length} 级（当前 ${lvl} 级），本轮补领 ${Math.min(missing.length, 10)} 级`);
+  for (const id of missing.slice(0, 10)) {
+    if (signal?.aborted) return;
+    const v = await step(session, log, "usr.share",
+      { shareId: 4, ext: { opType: 2, id } }, `[shareReward] 等级分享 ${id} 级`);
+    if (!v) break;
+    await sleep(stepDelay(opts));
+  }
+}
 
 // 客户端 PVideoDouble._tap_btn_video → UT.share(11,{opType:1}) → usr.share。
 // 块 118 = IVideoDouble{uid:0,videoCnt:1,eTime:2,uTime:3,cTime:4}；eTime 是双倍结束毫秒。
@@ -861,7 +887,8 @@ registerModule("guildRedpack", "公会红包", async ({ session, log, signal, op
 
 /* ---------------------------------------------------------------- 商店系 */
 
-// 商店礼包（免费礼包）：giftAll 一键领取之外，商城还有免费元宝礼包
+// 商店礼包（免费礼包）：商城免费元宝礼包
+
 // usr.share{shareId:8,ext:{opType:1,id:1}}，dLimit=4/天、间隔 2 小时。
 // 今日已领看分享块 31.0[8] recvCnt（日切见 shareRecvCnt），上次成功看 recvTime=4（缺失用 uTime=6）；
 // 每轮最多领 1 次，间隔没到不盲发。
@@ -869,8 +896,8 @@ registerModule("shopGiftbag", "商店礼包", async ({ session, log, signal, opt
   if (signal?.aborted) return;
   await step(session, log, "shopGiftbag.enter", {}, "[shopGiftbag] 看板");
   if (signal?.aborted) return;
-  await step(session, log, "shop.giftAll", {}, "[shopGiftbag] 一键领取");
-  if (signal?.aborted) return;
+  // shop.giftAll 只是客户端红点逻辑名、非游戏 op，发送恒回「路由参数有误」，
+  // 且 c_shop_giftbag 其余礼包均为付费充值包；免费项只有 share8，已在下方领取。
   const recvCnt = shareRecvCnt(session, 8);
   if (recvCnt >= 4) { log("[shopGiftbag] 商城免费元宝礼包今日已领满 4/4"); return; }
   const s = shareState(session, 8);

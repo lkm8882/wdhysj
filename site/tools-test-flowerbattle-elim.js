@@ -97,7 +97,7 @@ const ctx = (session, logs, extra = {}) => ({
   }
   console.log("=== 为紫打call actYzCall(5801)：dailyRecv+draw+节点奖，不发 flowerBattle op ===");
   {
-    const loginData = { "23": {
+    const loginData = { "7": { "0": { "32": { "1034": 3 } } }, "23": {
       "0": { 7001: { "0": 7001, "1": 58010, "2": 5801, "5": now - DAY, "7": now + DAY, "8": 1, "9": 2,
         "11": 0, "13": [1], "14": { "119": { "3": now - DAY } } } },
       "1": { 58010: { "0": 58010, "1": "为紫打call", "9": [[1, 100], [2, 500], [3, 99999]] } },
@@ -115,7 +115,7 @@ const ctx = (session, logs, extra = {}) => ({
     await captured.actFlowerBattle.run(ctx(session, logs));
     ok(calls.some((c) => c.op === "actYzCall.enter" && c.body.batchId === 7001), "actYzCall.enter");
     ok(calls.some((c) => c.op === "actYzCall.dailyRecv"), "drTime 非今日 → dailyRecv");
-    ok(calls.filter((c) => c.op === "actYzCall.draw").length === 4, "draw 逐次至道具不足停（3 成功+1 拒）");
+    ok(calls.filter((c) => c.op === "actYzCall.draw").length === 3, "draw 按道具1034余额逐次（3 次，不盲撞不足）");
     const nodes = calls.filter((c) => c.op === "actYzCall.recv").map((c) => c.body.idx);
     ok(JSON.stringify(nodes) === "[2]", `节点奖只领达标未领 idx=2（实际 ${nodes}）`);
     ok(!calls.some((c) => c.op.startsWith("actFlowerBattle")), "不向 5801 批次发 actFlowerBattle op（旧 $dataErr 根因）");

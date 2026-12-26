@@ -3,7 +3,7 @@
  * accountconfig.js — 账号级挂机配置 schema，与参考站面板 account_config 完全同构。
  * 默认值取自参考站 账号（s1234.示例昵称）的实测生效配置。
  *
- * 结构：script_modules（70 个功能开关）+ 每个模块的参数对象。
+ * 结构：script_modules（71 个功能开关）+ 每个模块的参数对象。
  * 存储：accounts.opts 列（JSON），config_revision 为内容哈希，用于导入导出比对。
  */
 const crypto = require("node:crypto");
@@ -26,7 +26,7 @@ const SCRIPT_MODULES = {
   // 参考站配置页有、早期遗漏的 5 个模块（表单 268 项 diff 得出）
   guild_shop: false, peddler: false, act_cabinet: false, act_celebrity: false, act_space: false,
   // 有卡片但漏在开关表里（moduleKey 存在 → 配置页能开，引擎必须能跑）
-  bag_use: false, friend_accept: false,
+  bag_use: false, friend_accept: false, bestie: true,
 };
 
 /* 模块中文名 —— 逐字对齐参考站配置页卡片标题（tools-cfgaudit 会校验一致性） */
@@ -48,7 +48,7 @@ const MODULE_NAMES = {
   customer_orders: "顾客订单", decorate_orders: "建材订单", resident_orders: "居民订单",
   act_tianyuanqiqi: "田园奇趣", auto_makeup_sign: "自动签到", first_craft_share: "花艺首做",
   vip_shop: "VIP商店购买", bag_use: "背包材料", friend_accept: "好友通过",
-  guild_shop: "公会商店", peddler: "云游商人", act_cabinet: "喵铺消消",
+  guild_shop: "公会商店", peddler: "云游商人", act_cabinet: "喵铺消消", bestie: "挚友",
   act_celebrity: "荣誉殿", act_space: "花游太空",
 };
 
@@ -148,7 +148,7 @@ function defaultConfig() {
       },
       quality_filter: [4], race_auto_take: true, plant_blacklist: [], race_take_delay: 0,
       take_flower_ids: [], build_gold_count: 4, flower_level_max: 0, flower_level_min: 0,
-      race_auto_finish: true, share_flower_ids: [], race_auto_do_task: true, race_auto_upgrade: true,
+      race_auto_finish: true, share_flower_ids: [], race_auto_do_task: true, race_auto_upgrade: false,
       race_buy_task_max: 0, race_upgrade_uids: [], race_auto_buy_task: false, build_yuanbao_count: 0,
       race_use_speed_card: false, specific_flower_ids: [], take_quality_filter: [],
       land_plant_flower_id: 0, share_quality_filter: [], race_delete_low_score: false,
