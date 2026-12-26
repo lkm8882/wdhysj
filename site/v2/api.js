@@ -499,6 +499,9 @@ function buildRouter({ sched = null } = {}) {
     ok(ctx.res, activitiesData());
   });
 
+  /* 报表页（只读数据视图：简报/收益/土地仓库/健康/日历/兑换分析/种植参考） */
+  require("./insights").registerInsights(r, { sched, requireUser, ownedAccount, ok, clampInt });
+
   return r;
 }
 

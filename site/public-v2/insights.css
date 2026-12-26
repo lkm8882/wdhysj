@@ -1,0 +1,38 @@
+/* 报表页（insights.js）样式：复用 app.css 变量，不改变现有布局 */
+.ins-tabs { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 6px; margin-bottom: 14px; scrollbar-width: none; }
+.ins-tabs::-webkit-scrollbar { display: none; }
+.ins-tab { flex: none; }
+.ins-table-wrap { overflow-x: auto; }
+.ins-table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+.ins-table th, .ins-table td { padding: 7px 8px; text-align: right; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.ins-table th:first-child, .ins-table td:first-child { text-align: left; }
+.ins-table th { color: var(--muted); font-weight: 600; }
+.ins-table tr.total td { font-weight: 700; background: var(--surface-2); }
+.ins-grid2 { display: grid; gap: 14px; }
+@media (min-width: 900px) { .ins-grid2 { grid-template-columns: 1fr 1fr; } }
+.ins-land-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 5px; }
+.ins-plot { aspect-ratio: 1; border-radius: 8px; border: 1px solid var(--line); background: var(--surface-2);
+  display: flex; align-items: center; justify-content: center; font-size: 10px; color: var(--muted);
+  cursor: pointer; overflow: hidden; padding: 1px; text-align: center; line-height: 1.15; }
+.ins-plot img { width: 78%; height: 78%; object-fit: contain; pointer-events: none; }
+.ins-plot.ripe { background: var(--pink-soft); border-color: var(--pink); }
+.ins-plot.growing { background: var(--green-soft); }
+.ins-plot.need-water { background: color-mix(in srgb, var(--blue) 18%, transparent); border-color: var(--blue); }
+.ins-plot.empty { opacity: .55; }
+.ins-plot.sel { outline: 2px solid var(--green); }
+.ins-toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+.ins-toolbar input[type="search"] { flex: 1; min-width: 130px; padding: 8px 11px; border: 1px solid var(--line);
+  border-radius: 10px; background: var(--surface); color: var(--ink); font-size: 14px; }
+.ins-toolbar select { padding: 8px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--surface); color: var(--ink); font-size: 14px; }
+.ins-wh-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+.ins-wh-item { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--line);
+  border-radius: 12px; background: var(--surface-2); font-size: 13px; min-width: 0; }
+.ins-wh-item .nm { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ins-wh-item img.ico, .ins-table img.ico { width: 24px; height: 24px; object-fit: contain; flex: none; vertical-align: -6px; }
+.ins-bars { display: flex; align-items: flex-end; gap: 3px; height: 110px; padding-top: 8px; }
+.ins-bar { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 0; }
+.ins-bar i { display: block; width: 100%; max-width: 26px; background: var(--green); border-radius: 4px 4px 0 0; min-height: 2px; }
+.ins-bar span { font-size: 10px; color: var(--muted); white-space: nowrap; }
+.ins-kv { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 13.5px; }
+.ins-kv b { font-variant-numeric: tabular-nums; }
