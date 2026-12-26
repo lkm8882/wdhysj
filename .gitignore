@@ -21,6 +21,9 @@ apk-analysis/asset-previews/
 apk-analysis/asset-samples/
 console-v2/public/game-assets/
 site/public/*.png
+# 小图标子集入库（映射引用的 334 张 PNG 约 1.7MB）；全量素材 console-v2/ 仍排除
+!site/assets/game-assets/
+!site/assets/game-assets/**
 
 # 备份与临时
 *.bak-*

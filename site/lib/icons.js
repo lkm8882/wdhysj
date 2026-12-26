@@ -2,9 +2,11 @@
 /**
  * icons.js — 可选的本地游戏素材图标（物品/花/种子/资源）。
  *
- * 素材是游戏版权资产且体积大（全量 124MB），不进公开仓库（.gitignore 已排除
- * console-v2/）。本地有采集素材时自动启用：默认找
- *   <项目根>/console-v2/public/game-assets/apk-catalog.json
+ * 仓库内带小图标子集 site/assets/game-assets/（映射引用的 334 张 PNG，
+ * 约 1.7MB；图标为游戏素材，版权归游戏方，仅供个人学习/自托管显示），
+ * 克隆下来开箱即有图标。本地有全量采集素材时优先用
+ *   <项目根>/console-v2/public/game-assets/apk-catalog.json（全量 124MB，
+ *   .gitignore 排除不入库）
  * 也可把素材目录放到 site/data/game-assets/，或用环境变量
  * GARDEN_ASSETS_DIR 指定目录（目录内需有 apk-catalog.json）。
  * 没有素材时 available=false，前端纯文字显示，不留破图占位。
@@ -19,6 +21,7 @@ const SITE_ROOT = path.join(__dirname, "..");
 const CANDIDATE_DIRS = [
   process.env.GARDEN_ASSETS_DIR,
   path.join(SITE_ROOT, "..", "console-v2", "public", "game-assets"),
+  path.join(SITE_ROOT, "assets", "game-assets"),
   path.join(SITE_ROOT, "data", "game-assets"),
 ].filter(Boolean);
 
