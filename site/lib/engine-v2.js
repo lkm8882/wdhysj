@@ -260,7 +260,21 @@ async function connectInitial(params, log, signal) {
   }
 }
 
+/** 掉线后首次重连前等待（reconnect.initial_delay_minutes，默认 0=即时） */
+function initialReconnectDelayMinutes(conf) {
+  const n = Number(conf?.initial_delay_minutes ?? 0);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+async function waitBeforeReconnect(conf, log, signal) {
+  const minutes = initialReconnectDelayMinutes(conf);
+  if (!minutes) return;
+  log(`[engine-v2] 掉线后等待 ${minutes} 分钟再重连（initial_delay_minutes）`);
+  await sleep(minutes * 60000, signal);
+}
+
 async function reconnect(session, conf, log, signal) {
+  await waitBeforeReconnect(conf, log, signal);
   let retries = 0;
   for (;;) {
     throwIfAborted(signal);
@@ -560,6 +574,7 @@ async function runEngine({
             closeQuietly(session); // detach timed-out module work from the next session
             session = null;
             if (round < maxRounds && !signal?.aborted) {
+              await waitBeforeReconnect(cfg?.reconnect, log, signal);
               session = await connectInitial({ account, log, bundle: oldBundle, watchDir }, log, signal);
               exposeSession(session);
               saveBundle();
@@ -662,5 +677,6 @@ module.exports = {
   resolveOpts: legacy.resolveOpts,
   orderedModuleIds,
   MODULE_THROTTLE_MS,
+  initialReconnectDelayMinutes,
   runEngine,
 };

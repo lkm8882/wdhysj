@@ -78,7 +78,9 @@ function defaultConfig() {
       auto_delete_inactive_days: 0,
     },
     reconnect: {
-      enabled: true, delay_minutes: 1, max_retries: 10,
+      // initial_delay_minutes：掉线/会话失效后首次重连前等待分钟数，0=即时重连（默认）；
+      // delay_minutes 是重连失败后的重试间隔。
+      enabled: true, initial_delay_minutes: 0, delay_minutes: 1, max_retries: 10,
       types: {
         kicked: { enabled: true, delay_minutes: 1, max_retries: 10 },
         network: { enabled: true, delay_minutes: 1, max_retries: 10 },
