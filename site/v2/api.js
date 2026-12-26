@@ -67,6 +67,7 @@ function accountView(a, sched) {
   const live = sched ? sched.getLiveSession(a.id) : null;
   let land = null;
   let resource = null;
+  let warehouse = null;
   if (live) {
     try {
       const { decodeAll } = require("../lib/modulestate");
@@ -82,6 +83,13 @@ function accountView(a, sched) {
       if (views.resource) {
         resource = { ...views.resource };
         delete resource.charm; // IUsr[51] 是登录渠道不是魅力值，不展示未验证标签
+      }
+      if (Array.isArray(views.warehouse) && views.warehouse.length) {
+        // 只带数量最多的 30 种，总览折叠区展示用，不撑大 SSE 快照
+        warehouse = {
+          totalKinds: views.warehouse.length,
+          items: [...views.warehouse].sort((x, y) => y.count - x.count).slice(0, 30),
+        };
       }
     } catch { /* 解码失败不阻断总览 */ }
   }
@@ -108,6 +116,7 @@ function accountView(a, sched) {
     },
     land,
     resource,
+    warehouse,
     today: stats.items
       .filter((i) => i.day !== 0)
       .map((i) => ({ key: i.key, label: i.label, day: i.day })),
@@ -491,6 +500,12 @@ function buildRouter({ sched = null } = {}) {
   r.get("/api/v2/redeem/sync-state", (ctx) => {
     requireUser(ctx);
     ok(ctx.res, require("../lib/redeemcodes").syncState());
+  });
+
+  /* 本地素材图标映射（无素材时 available=false，前端纯文字降级） */
+  r.get("/api/v2/icons", (ctx) => {
+    requireUser(ctx);
+    ok(ctx.res, require("../lib/icons").iconMap());
   });
 
   /* 活动 */

@@ -50,6 +50,11 @@ const server = http.createServer(async (req, res) => {
       throw new ApiError(404, "NOT_FOUND", "no route");
     }
     if (p.startsWith("/api/")) throw new ApiError(404, "NOT_FOUND", "1.x API 未在此进程提供，请用 /api/v2/*");
+    if (p.startsWith("/game-assets/")) {
+      // 可选本地素材图标（不进仓库）；无素材回 404，前端自动隐藏图标
+      if (require("../lib/icons").serveAsset(res, p)) return;
+      throw new ApiError(404, "NOT_FOUND", "no asset");
+    }
     if (p === "/config-schema.json") {
       if (serveStatic(res, PUBLIC_V1, "/config-schema.json")) return;
     }

@@ -15,6 +15,15 @@ const fmtTime = (t) => {
     : d.toLocaleString("zh-CN", { hour12: false, month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
 };
 const clone = (o) => JSON.parse(JSON.stringify(o ?? {}));
+/* 本地素材小图标（可选）：有图行内辅助识别，无图/加载失败纯文字，不留占位 */
+const STAT_ICON = { gld: 11, exp: 2, dmd: 1, speed_up_card: 1001 };
+function iconHtml(itemId, cls = "ico", blank = false) {
+  const m = state.icons;
+  if (!m?.available || itemId == null) return "";
+  const url = m.items?.[itemId] || m.flowers?.[itemId] || m.seeds?.[itemId];
+  if (url) return `<img class="${cls}" src="${esc(url)}" alt="" loading="lazy" decoding="async" onerror="this.remove()">`;
+  return blank ? `<span class="${cls}"></span>` : ""; // 仓库列表对齐用，不显示破图
+}
 const getPath = (o, p) => p.split(".").reduce((x, k) => (x == null ? undefined : x[k]), o);
 function setPath(o, p, v) {
   const ks = p.split(".");
@@ -32,6 +41,7 @@ const state = {
   favorites: new Set(JSON.parse(localStorage.getItem("garden2-favorites") || "[]")),
   runs: [], runId: null, logFilter: "all", logSearch: "", logAccount: "all",
   redeemAccountId: null, redeemFilter: "all",
+  icons: null, warehouseOpen: new Set(),
   dailyCache: {}, sse: null, pollTimer: null, logTimer: null,
 };
 
@@ -131,6 +141,27 @@ function sparkHtml(accountId) {
     </svg>
     <div class="muted small">近 ${vals.length} 天金币收益走势</div></div>`;
 }
+function resourceHtml(a) {
+  const r = a.resource;
+  if (!r) return "";
+  const items = [
+    [1, "元宝", r.diamond], [11, "金币", r.gold],
+    [7, "水滴", r.water_max ? `${fmt(r.water)}/${fmt(r.water_max)}` : r.water],
+    [1001, "加速卡", r.speedup_card],
+  ].filter(([, , v]) => v != null);
+  if (!items.length) return "";
+  return `<div class="res-strip">${items.map(([id, label, v]) =>
+    `<span class="res">${iconHtml(id)}<span class="res-k">${label}</span><b>${typeof v === "string" ? v : fmt(v)}</b></span>`).join("")}</div>`;
+}
+function warehouseHtml(a) {
+  const w = a.warehouse;
+  if (!w?.items?.length) return "";
+  return `<details class="warehouse" data-wh="${a.id}" ${state.warehouseOpen.has(a.id) ? "open" : ""}>
+    <summary>仓库物品 · ${fmt(w.totalKinds)} 种（数量前 ${w.items.length}）</summary>
+    <div class="wh-grid">${w.items.map((it) =>
+      `<div class="wh-item">${iconHtml(it.item_id, "ico ico-lg", true)}<span class="wh-name">${esc(it.name)}</span><span class="wh-count">×${fmt(it.count)}</span></div>`).join("")}</div>
+  </details>`;
+}
 function accountCardHtml(a) {
   const running = !!a.run;
   const today = (a.today || []).slice(0, 6);
@@ -153,14 +184,16 @@ function accountCardHtml(a) {
     </div>
     ${a.lastError ? `<div style="padding:12px 18px 0"><div class="alert alert-danger" style="margin:0"><span>⚠️ ${esc(a.lastError)}</span></div></div>` : ""}
     ${landHtml(a)}
+    ${resourceHtml(a)}
     <div class="acct-today">
       <div class="t-title">今日收益</div>
       ${today.length ? `<div class="gain-grid">${today.map((t) => `
-        <div class="gain"><div class="k">${esc(t.label)}</div>
+        <div class="gain"><div class="k">${iconHtml(STAT_ICON[t.key], "ico ico-sm")}${esc(t.label)}</div>
         <div class="v ${t.day > 0 ? "pos" : ""}">${t.day > 0 ? "+" : ""}${fmt(t.day)}</div></div>`).join("")}</div>`
         : '<div class="muted small">今天还没有统计到收益，跑完一轮后更新。</div>'}
     </div>
     ${sparkHtml(a.id)}
+    ${warehouseHtml(a)}
     <div class="acct-actions">
       ${running
         ? `<button class="btn btn-danger btn-sm" data-act="stop" data-id="${a.id}">停止托管</button>`
@@ -190,7 +223,7 @@ function renderOverview() {
     <div class="hero">
       <div class="hero-title">今日全账号收益</div>
       <div class="hero-nums">${heroNums.length ? heroNums.map((t) => `
-        <div class="num"><div class="v">${t.day > 0 ? "+" : ""}${fmt(t.day)}</div><div class="k">${esc(t.label)}</div></div>`).join("")
+        <div class="num"><div class="v">${t.day > 0 ? "+" : ""}${fmt(t.day)}</div><div class="k">${iconHtml(STAT_ICON[t.key], "ico ico-sm")}${esc(t.label)}</div></div>`).join("")
         : '<div class="num"><div class="v">—</div><div class="k">暂无统计</div></div>'}</div>
       <div class="hero-sub">更新于 ${fmtTime(d.at)} · 总览为纯读取，不会额外登录游戏、不会顶掉托管会话</div>
     </div>
@@ -204,6 +237,10 @@ function renderOverview() {
           <span class="preset-sub">开 ${p.modules} 个模块</span></button>`).join("")}</div>
     </div>`
     : '<div class="card empty">还没有绑定游戏账号，去「账号」页添加。</div>'}`;
+  $$("details.warehouse", el).forEach((d) => d.addEventListener("toggle", () => {
+    const id = Number(d.dataset.wh);
+    if (d.open) state.warehouseOpen.add(id); else state.warehouseOpen.delete(id);
+  }));
   $("#ov-refresh")?.addEventListener("click", () => refreshOverview(true));
   const sel = $("#preset-account");
   if (sel) sel.addEventListener("change", () => { state.accountId = Number(sel.value); });
@@ -971,6 +1008,7 @@ function demoApi(path, opts = {}) {
     { key: "planting", label: "🌱 只种花", desc: "只种花培育。", modules: 10 },
     { key: "rest", label: "🌙 休息", desc: "仅签到/邮件/兑换码。", modules: 3 },
   ] };
+  if (path === "/api/v2/icons") return { available: false, items: {}, flowers: {}, seeds: {}, resources: {} };
   if (path === "/api/v2/overview") return {
     at: Date.now(), version: "2.0.0", scheduler: true, running: 2, accounts: accountsDemo,
     todayTotals: [
@@ -1038,6 +1076,7 @@ async function boot() {
   $("#login-view").classList.add("hide");
   $("#main-view").classList.remove("hide");
   try { state.presets = (await api("/api/v2/presets")).presets || []; } catch { state.presets = []; }
+  try { state.icons = await api("/api/v2/icons"); } catch { state.icons = null; }
   await refreshOverview();
   startLive();
   const saved = localStorage.getItem("garden2-view");

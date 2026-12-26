@@ -251,6 +251,21 @@ html[data-theme="dark"] .chip.active { color: #14220f; }
 .land-bar i { display: block; height: 100%; }
 .land-legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12.5px; color: var(--muted); margin-top: 8px; }
 .land-legend .dot { width: 9px; height: 9px; border-radius: 3px; display: inline-block; margin-right: 4px; }
+/* 本地素材小图标：固定尺寸行内辅助，不改变布局结构 */
+.ico { width: 20px; height: 20px; object-fit: contain; vertical-align: -5px; margin-right: 4px; flex: none; }
+.ico-sm { width: 16px; height: 16px; vertical-align: -3px; margin-right: 3px; }
+.ico-lg { width: 26px; height: 26px; margin-right: 0; }
+.res-strip { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 12px 18px 0; font-size: 13px; }
+.res-strip .res { display: inline-flex; align-items: center; white-space: nowrap; }
+.res-strip .res-k { color: var(--muted); margin-right: 4px; }
+.res-strip b { font-variant-numeric: tabular-nums; }
+.warehouse { padding: 10px 18px 0; }
+.warehouse summary { font-size: 12.5px; color: var(--muted); cursor: pointer; padding: 4px 0; }
+.wh-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 12px; margin-top: 8px; }
+@media (max-width: 420px) { .wh-grid { grid-template-columns: 1fr; } }
+.wh-item { display: flex; align-items: center; gap: 7px; font-size: 13px; min-width: 0; }
+.wh-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wh-count { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .acct-today { padding: 14px 18px 4px; }
 .acct-today .t-title { font-size: 12.5px; color: var(--muted); margin-bottom: 8px; }
 .gain-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 8px; }
