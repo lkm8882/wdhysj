@@ -14,6 +14,7 @@ const acts = [
 
 assert.strictEqual(isKnown(acts[0]), true);
 assert.strictEqual(isKnown(acts[1]), false);
+assert.strictEqual(isKnown({ name: "花灵双倍加成二轮六期第1周" }), true, "4401双倍加成已被花灵派遣通用覆盖");
 
 const first = diffActs(acts, {});
 assert.strictEqual(first.fresh.length, 3, "首次全部为新活动");
