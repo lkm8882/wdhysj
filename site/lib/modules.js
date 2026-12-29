@@ -366,11 +366,18 @@ registerModule("randomEvent", "随机事件", async ({ session, log, signal, opt
   const eventMap = (fromEnter && typeof fromEnter === "object")
     ? fromEnter
     : session.loginData?.["129"]?.["0"]?.["1"];
-  const ids = (eventMap && typeof eventMap === "object" && !Array.isArray(eventMap))
-    ? [...new Set(Object.entries(eventMap)
-      .map(([k, row]) => Number(row && typeof row === "object" ? (row["0"] ?? k) : k))
-      .filter((n) => Number.isFinite(n) && n > 0))]
+  // 事件签名带 posIdx/dialogId：同一 eventId 一天可多次刷新（实测 6004
+  // 2026-12-29 同日成功 2 次、间隔约 9 小时），不能按 id 当日封死；
+  // 不同位置/对话的新事件签名不同，不会被旧标记误挡。
+  const entries = (eventMap && typeof eventMap === "object" && !Array.isArray(eventMap))
+    ? [...new Map(Object.entries(eventMap).map(([k, row]) => {
+      const r = row && typeof row === "object" ? row : {};
+      const id = Number(r["0"] ?? k);
+      const sig = `${id}:${r["1"] ?? ""}:${r["2"] ?? ""}`;
+      return [sig, { id, sig }];
+    }).filter(([, e]) => Number.isFinite(e.id) && e.id > 0)).values()]
     : [];
+  const ids = entries.map((e) => e.id);
   log(`[randomEvent] 事件 ${ids.length} 个`);
   if (!ids.length && (!eventMap || typeof eventMap !== "object" || Object.keys(eventMap).length)) {
     // 解析不到（无 eventMap，或有行但取不到 eventId）：打一行结构键名便于定位，
@@ -386,13 +393,33 @@ registerModule("randomEvent", "随机事件", async ({ session, log, signal, opt
     }
     return;
   }
-  for (const id of ids) {
+  // 处理成功后 loginData 深合并不会删掉 eventMap 旧行，enter 又不带 129 段
+  // 时每轮回退到这份残留数据重发 doAffair、回 $dataErr（2026-12-29 双号
+  // 21 次，单事件最长连探约 50 分钟直到会话重启）。成功或 $dataErr 的
+  // 事件签名记 2 小时（runstate 落盘、按账号隔离，模式同顾客旧单），
+  // 期间不再重探；事件刷新间隔实测数小时，2 小时后同签名新事件仍可处理。
+  // 其他临时错误不标记，下一轮照常重试。
+  const rs = require("./runstate");
+  const doneKey = (sig) => account?.id ? `randomEventDone:${account.id}:${sig}` : null;
+  const isDone = (sig) => {
+    const k = doneKey(sig);
+    return k ? !!rs.get(k) : (session.__randomEventDone || new Set()).has(sig);
+  };
+  const markDone = (sig) => {
+    const k = doneKey(sig);
+    if (k) rs.set(k, { at: Date.now(), until: Date.now() + 2 * 3600 * 1000 });
+    else (session.__randomEventDone ||= new Set()).add(sig);
+  };
+  for (const { id, sig } of entries) {
     if (signal?.aborted) return;
+    if (isDone(sig)) continue;
     try {
       const v = await session.send("randomEvent.doAffair", { eventId: id });
+      markDone(sig);
       log(`[randomEvent] 处理 ${id} → ${Object.keys(v).length} 块`);
     } catch (e) {
       rethrowControlError(e);
+      if (/\$dataErr/.test(String(e.message))) markDone(sig);
       log(`[randomEvent] ${id} 失败：${e.message}`);
     }
     await sleep(stepDelay(opts));

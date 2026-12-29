@@ -447,6 +447,47 @@ async function run() {
   await engine.getModule("flowerArt").run({ ...ctx, account: { id: 987002 }, session: vaseSession, cfg: vaseCfg });
   assert(!calls.some((c) => c.op === "flowerArt.makeFlowerArt" && firstVases.has(c.body.vaseId)), "坏花瓶缓存后第二轮不得重试同一花瓶");
 
+  // --- 2026-12-29 残留 dataErr 修复回归（randomEvent / 花笺） ---
+  // randomEvent：成功后同签名下一轮不再重探（loginData 残留旧行），
+  // 同 eventId 换 posIdx 是新事件、照常处理
+  calls.length = 0;
+  const reSession = mk({ 129: { 0: { 1: { 6004: { 0: 6004, 1: 2, 2: 11 } } } } },
+    (op) => (op === "randomEvent.enter" ? {} : { 1: {} }));
+  await engine.getModule("randomEvent").run({ ...ctx, account: { id: 987003 }, session: reSession });
+  await engine.getModule("randomEvent").run({ ...ctx, account: { id: 987003 }, session: reSession });
+  assert(calls.filter((c) => c.op === "randomEvent.doAffair").length === 1, "randomEvent 成功后同签名不得每轮重探");
+  reSession.loginData[129][0][1][6004][1] = 3;
+  await engine.getModule("randomEvent").run({ ...ctx, account: { id: 987003 }, session: reSession });
+  assert(calls.filter((c) => c.op === "randomEvent.doAffair").length === 2, "randomEvent 同号换位置是新事件应处理");
+  // 花笺无任务记录：回退猜 1/2/3 号 dataErr 后当日只探一轮，且不补发直领
+  calls.length = 0;
+  const hjAct = (bid, rcds) => ({ 23: {
+    0: { [bid]: { 1: 8801, 5: 0, 7: Date.now() + 86400000 } },
+    1: { 8801: { 1: "花笺集芳", 2: "" } },
+    ...(rcds ? { 3: rcds } : {}),
+  } });
+  const hjGuessSession = mk(hjAct(777001), (op) => {
+    if (op.startsWith("actCyclicNote.")) throw new Error("数据有误（code=$dataErr args=[]）");
+    return {};
+  });
+  await engine.getModule("actHuajian").run({ ...ctx, account: { id: 987004 }, session: hjGuessSession, cfg: {} });
+  await engine.getModule("actHuajian").run({ ...ctx, account: { id: 987004 }, session: hjGuessSession, cfg: {} });
+  assert(calls.filter((c) => c.op === "actCyclicNote.recvTaskRwd").length === 3, "花笺猜测号 dataErr 后当日不得每轮重探");
+  assert(!calls.some((c) => c.op === "actCyclicNote.directRecvTaskRwd"), "花笺 recv 回 dataErr 后不得补发直领");
+  // 花笺真实任务号：dataErr 标记期内不重探；code=259 照旧走直领且不标记
+  calls.length = 0;
+  const hjRealSession = mk(hjAct(777002, { "777002|1": { 3: { 2003: 1, 2005: 1 }, 5: {} } }), (op, body) => {
+    if (op === "actCyclicNote.recvTaskRwd" && body.taskId === 2003) throw new Error("数据有误（code=$dataErr args=[]）");
+    if (op === "actCyclicNote.recvTaskRwd") throw new Error("服务器拒绝请求（code=259 args=[]）");
+    if (op === "actCyclicNote.directRecvTaskRwd") return { 1: {} };
+    return {};
+  });
+  await engine.getModule("actHuajian").run({ ...ctx, account: { id: 987005 }, session: hjRealSession, cfg: {} });
+  await engine.getModule("actHuajian").run({ ...ctx, account: { id: 987005 }, session: hjRealSession, cfg: {} });
+  assert(calls.filter((c) => c.op === "actCyclicNote.recvTaskRwd" && c.body.taskId === 2003).length === 1, "花笺真实任务 dataErr 后标记期内不得重探");
+  assert(!calls.some((c) => c.op === "actCyclicNote.directRecvTaskRwd" && c.body.taskId === 2003), "花笺真实任务 dataErr 后不得补发直领");
+  assert(calls.filter((c) => c.op === "actCyclicNote.directRecvTaskRwd" && c.body.taskId === 2005).length === 2, "花笺 code=259 应每轮照旧走直领（不标记）");
+
   process.stdout.write("PASS: real zoo schema, miniGame type, guild land schema/filter, market names, flower art inventory, water schemas/thresholds, court guards, pearl hire shop/tier guards, control errors\n");
 }
 

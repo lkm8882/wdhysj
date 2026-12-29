@@ -3279,7 +3279,7 @@ async function buyActGifts(session, log, opts, act, limit, tag) {
 }
 
 // 花笺集芳：actCyclicNote{batchId}  unlockTaskSlot{slotId} / recvTaskRwd{taskId} / directRecvTaskRwd{taskId}
-registerModule("actHuajian", "花笺集芳", async ({ session, log, signal, opts, cfg }) => {
+registerModule("actHuajian", "花笺集芳", async ({ session, log, signal, opts, cfg, account }) => {
   const conf = cfg?.activity?.huajian || {};
   await runActByName(session, log, signal, opts, ["花笺", "集芳"], async (act) => {
     const bid = act.batchId;
@@ -3300,11 +3300,42 @@ registerModule("actHuajian", "花笺集芳", async ({ session, log, signal, opts
       const taskIds = new Set();
       for (const r of rcds) for (const k of Object.keys(r.progress || {})) taskIds.add(Number(k));
       const list = [...taskIds].filter((n) => Number.isFinite(n) && n > 0).slice(0, 12);
-      for (const taskId of list.length ? list : [1, 2, 3]) {
+      // $dataErr = 任务号不存在/已领取后 loginData 残留旧进度，重复试探
+      // 结果不变（2026-12-29 一号无任务记录、回退猜 1/2/3 号，每轮
+      // recv+直领双发全 dataErr，共 72 次）。recv 回 $dataErr 时直领
+      // 实测也必回 $dataErr，不再补发。标记分两种（runstate 落盘、
+      // 按账号+批次隔离）：猜测号当日不再探（真任务记录出现后走真实
+      // 任务号，不受影响）；真实任务号只记 2 小时——同一任务号同日
+      // 可进入新一轮并再次成功领取（实测二号 2003/2005 早上 dataErr、
+      // 晚上同日领成），当日封死会误杀。成功不标记（同号可反复领），
+      // code=259 等其他拒绝照旧走直领，临时错误下一轮可重试。
+      const rs = require("./runstate");
+      const guessed = !list.length;
+      const errKey = (taskId) => account?.id
+        ? `${guessed ? "huajianGuessDone" : "huajianDataErr"}:${account.id}:${bid}:${taskId}` : null;
+      const isMarked = (taskId) => {
+        const k = errKey(taskId);
+        if (k) return guessed ? rs.isToday(k) : !!rs.get(k);
+        return (session.__huajianDataErr || new Set()).has(`${bid}:${taskId}`);
+      };
+      const markErr = (taskId) => {
+        const k = errKey(taskId);
+        if (k) {
+          if (guessed) rs.markToday(k);
+          else rs.set(k, { at: Date.now(), until: Date.now() + 2 * 3600 * 1000 });
+        } else (session.__huajianDataErr ||= new Set()).add(`${bid}:${taskId}`);
+      };
+      const isDataErr = () => /\$dataErr/.test(session.__lastStepError || "");
+      for (const taskId of guessed ? [1, 2, 3] : list) {
         if (signal?.aborted) return;
+        if (isMarked(taskId)) continue;
         const v = await step(session, log, "actCyclicNote.recvTaskRwd", { batchId: bid, taskId }, `[花笺] 领任务 ${taskId}`);
         if (!v || !Object.keys(v).length) {
-          await step(session, log, "actCyclicNote.directRecvTaskRwd", { batchId: bid, taskId }, `[花笺] 直领 ${taskId}`);
+          if (isDataErr()) markErr(taskId);
+          else {
+            const dv = await step(session, log, "actCyclicNote.directRecvTaskRwd", { batchId: bid, taskId }, `[花笺] 直领 ${taskId}`);
+            if ((!dv || !Object.keys(dv).length) && isDataErr()) markErr(taskId);
+          }
         }
         await sleep(stepDelay(opts));
       }
