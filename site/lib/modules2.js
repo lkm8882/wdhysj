@@ -1726,6 +1726,14 @@ registerModule("friendStealFull", "好友偷花", async ({ session, log, signal,
   const me = myGameUid(session);
   const maxFriends = Math.max(1, Number(conf.max_friends_per_cycle ?? 20));
   const maxSteal = Math.max(1, Number(conf.max_steal_per_cycle ?? 50));
+  // 时间预算：逐块精确偷每块一次请求+间隔，好友多/目标多时单轮可拖过引擎
+  // 5 分钟模块超时，触发换会话+重连等待+整轮中断（2027-01-02 实查：账号2
+  // 每轮目标中位 110 块、成功中位 0，1.7 天超时 23 次全在此模块）。
+  // 预算内没偷完就正常收尾，剩余好友靠下面的轮转游标下轮继续。
+  const budgetMs = Math.min(240000, Math.max(1000,
+    Number(conf.time_budget_ms ?? (Number(conf.time_budget_seconds ?? 150) * 1000)) || 150000));
+  const startedAt = Date.now();
+  const overBudget = () => Date.now() - startedAt >= budgetMs;
   const qf = (conf.target_qualities || []).map(Number).filter(Boolean);
   const onlyIds = new Set((conf.target_flower_ids || []).map(Number).filter(Boolean));
   const excIds = new Set((conf.exclude_flower_ids || []).map(Number).filter(Boolean));
@@ -1766,7 +1774,17 @@ registerModule("friendStealFull", "好友偷花", async ({ session, log, signal,
   if (elfBanNames.length) friends = friends.filter((f) => !elfBanNames.some((n) => normalizedName(f.name) === normalizedName(n)));
   log(`[steal] 模式 ${mode}（普通=${stealNormal} 花灵=${stealElvesMode}）`);
 
-  friends = friends.filter((f) => !stealBadFriends.has(f.uid)).slice(0, maxFriends);
+  friends = friends.filter((f) => !stealBadFriends.has(f.uid));
+  // 好友轮转：好友数超过每轮上限时固定取前 N 个会让后面的好友永远轮不到，
+  // 用持久化游标每轮换一批（整机重启不丢）。
+  if (friends.length > maxFriends) {
+    const rs = require("./runstate");
+    const key = `stealCursor:${account?.id ?? 0}`;
+    const offset = ((Number(rs.get(key)?.offset) || 0) % friends.length + friends.length) % friends.length;
+    friends = friends.slice(offset).concat(friends.slice(0, offset));
+    try { rs.set(key, { offset: (offset + maxFriends) % friends.length }); } catch {}
+  }
+  friends = friends.slice(0, maxFriends);
   if (!friends.length) { log("[steal] 无可偷好友，跳过"); return; }
 
   // 3) 批量查可偷状态
@@ -1792,6 +1810,10 @@ registerModule("friendStealFull", "好友偷花", async ({ session, log, signal,
 
   for (const f of friends) {
     if (signal?.aborted || dailyDone || done >= maxSteal) return;
+    if (overBudget()) {
+      log(`[steal] 本轮时间预算 ${Math.round(budgetMs / 1000)} 秒已用完，剩余好友下轮轮转继续（已偷 ${done} 次）`);
+      return;
+    }
     if (!stealable.has(f.uid)) continue;
 
     // 4) 取好友家园，按品质筛地块
@@ -1857,13 +1879,24 @@ registerModule("friendStealFull", "好友偷花", async ({ session, log, signal,
     }
 
     // 6) 逐块精确偷
+    // 连续失败熔断：目标地块多半已被别人偷过/不可偷时逐块试完几十块纯耗
+    // 时间（失败此前静默无日志）。连续 8 次无成功就换下一个好友，
+    // 首个失败原因记一条日志便于诊断；成功即清零。
+    let failStreak = 0;
     for (const t of targets) {
       if (signal?.aborted || dailyDone || done >= maxSteal) return;
+      if (overBudget()) {
+        log(`[steal] 本轮时间预算 ${Math.round(budgetMs / 1000)} 秒已用完，剩余目标下轮轮转继续（已偷 ${done} 次）`);
+        return;
+      }
       try {
         const v = await session.send("frdSteal.steal", { frdUid: f.uid, landId: t.landId, stealElves: 0 }, 8000);
         if (v && Object.keys(v).length) {
           done++;
+          failStreak = 0;
           log(`[steal] ${f.uid} 地${t.landId} ${flowers.name(t.flowerId)} 成功（累计 ${done}）`);
+        } else {
+          failStreak++;
         }
       } catch (e) {
         if (isCriticalSessionError(e)) throw e;
@@ -1877,7 +1910,14 @@ registerModule("friendStealFull", "好友偷花", async ({ session, log, signal,
         if (/次数不足|购买/.test(msg) && conf.buy_attempts) {
           const n = Math.max(1, Number(conf.buy_count ?? 1));
           await step(session, log, "frdExt.buyStealCnt", { frdUid: f.uid, buyCnt: n }, "[steal] 买次数");
+        } else {
+          if (failStreak === 0) log(`[steal] ${f.uid} 偷取失败（首例）：${msg.slice(0, 50)}`);
+          failStreak++;
         }
+      }
+      if (failStreak >= 8) {
+        log(`[steal] ${f.uid} 连续失败 ${failStreak} 次，跳过该好友剩余目标`);
+        break;
       }
       await sleep(Math.min(stepDelay(opts), 800));
     }
@@ -1887,6 +1927,10 @@ registerModule("friendStealFull", "好友偷花", async ({ session, log, signal,
       const wantElf = new Set((conf.steal_elf_ids || []).map(Number).filter(Boolean));
       for (const landId of elfTargets) {
         if (signal?.aborted || dailyDone || done >= maxSteal) return;
+        if (overBudget()) {
+          log(`[steal] 本轮时间预算 ${Math.round(budgetMs / 1000)} 秒已用完，剩余花灵目标下轮轮转继续（已偷 ${done} 次）`);
+          return;
+        }
         const L = landMap[String(landId)] || {};
         const elvesId = Number(L?.["6"] ?? 0);
         if (wantElf.size && !wantElf.has(elvesId)) continue;

@@ -314,8 +314,53 @@ async function testSkipAuditControls() {
   }
 }
 
+async function testFriendStealBudgetFuseRotation() {
+  const landMap = (n) => Object.fromEntries(
+    Array.from({ length: n }, (_, i) => [String(i + 1), { 0: 23001, 4: [], 5: 0, 6: 0 }]));
+  const mk = (friends, home, steal, conf = {}) => {
+    const f = fixture({}, async (op, body) => {
+      if (op === "frd.enter") return { 110: { 0: friends.map((uid) => ({ 0: uid })) } };
+      if (op === "frdSteal.getStealStateByUids") {
+        return { 111: { 4: Object.fromEntries(body.uids.map((u) => [u, 1])) } };
+      }
+      if (op === "frdHome.getFrdHomeInfo") return { 133: { 0: { 1: home } } };
+      if (op === "frdSteal.steal") return steal(op, body);
+      return {};
+    });
+    f.context.account = { id: 987001 };
+    f.context.cfg = { friend_steal: { mode: "normal", steal_elves: false, target_flower_ids: [23001], ...conf } };
+    return f;
+  };
+  const uid = 20000000001;
+
+  // 连续失败熔断：30 个目标全失败，只试 8 次就换人，不逐块耗完
+  const fuse = mk([uid], landMap(30), async () => { throw new Error("已被偷过"); });
+  await run("friendStealFull", fuse);
+  assert.equal(fuse.calls.filter((c) => c.op === "frdSteal.steal").length, 8,
+    "偷花连续失败 8 次应熔断跳过该好友剩余目标");
+  assert.ok(fuse.logs.some((l) => l.includes("连续失败")), "熔断应记日志");
+
+  // 时间预算：预算 1 秒、每块间隔 300ms，成功也应在预算内正常收尾而非拖到模块超时
+  const budget = mk([uid], landMap(30), async () => ({ 1: {} }), { time_budget_ms: 1000 });
+  await run("friendStealFull", budget);
+  const budgetCalls = budget.calls.filter((c) => c.op === "frdSteal.steal").length;
+  assert.ok(budgetCalls >= 2 && budgetCalls <= 6, `时间预算应截断逐块偷取，实际 ${budgetCalls} 次`);
+  assert.ok(budget.logs.some((l) => l.includes("时间预算")), "预算收尾应记日志");
+
+  // 好友轮转：25 个好友每轮取 20，第二轮应从第 21 个开始，后面的好友不被饿死
+  const many = Array.from({ length: 25 }, (_, i) => 20000000000 + i + 1);
+  const first = mk(many, {}, async () => ({}));
+  await run("friendStealFull", first);
+  const second = mk(many, {}, async () => ({}));
+  await run("friendStealFull", second);
+  const uidsOf = (f) => f.calls.find((c) => c.op === "frdSteal.getStealStateByUids").body.uids;
+  assert.equal(uidsOf(first)[0], many[0], "第一轮从好友列表开头取");
+  assert.equal(uidsOf(second)[0], many[20], "第二轮应轮转到第 21 个好友");
+}
+
 (async () => {
   await testRoadGrow();
+  await testFriendStealBudgetFuseRotation();
   await testPass("flowerPass");
   await testPass("flowerElvesPass");
   await testEntryAndControlErrors();
@@ -328,5 +373,5 @@ async function testSkipAuditControls() {
   await testRackSaleState();
   await testLandUnlockBound();
   await testSkipAuditControls();
-  console.log("PASS: road growth; flower passes; entry/control errors; video-double/share; harvest counts; main-task eligibility; benefit recharge; sign grades; anti-fraud statuses; rack selling/ready/idle; land unlock bound; audit cancellation/control errors.");
+  console.log("PASS: road growth; friend-steal budget/fuse/rotation; flower passes; entry/control errors; video-double/share; harvest counts; main-task eligibility; benefit recharge; sign grades; anti-fraud statuses; rack selling/ready/idle; land unlock bound; audit cancellation/control errors.");
 })().catch((error) => { console.error(error); process.exitCode = 1; });
