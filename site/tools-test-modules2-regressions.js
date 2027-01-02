@@ -1,5 +1,9 @@
 "use strict";
 
+// runstate 隔离到临时文件，测试不写生产状态
+process.env.GARDEN_RUNSTATE_FILE = require("node:path").join(
+  require("node:os").tmpdir(), `runstate-test-modules2-${process.pid}.json`);
+
 const assert = require("node:assert/strict");
 require("./lib/modules");
 const engine = require("./lib/engine");
@@ -161,6 +165,19 @@ async function testVideoDoubleAndShare() {
     const f = fixture({ 118: { 2: 0 } }, async () => { throw Object.assign(new Error(code), { code }); });
     await assert.rejects(run("videoDouble", f), (e) => e.code === code, `双倍金币应传播 ${code}`);
   }
+  // issue #3：支付宝等渠道校验视频 token，usr.share 回 code=5201。
+  // 应明确提示渠道差异且当日退避，不每轮重试、不伪造 token。
+  const refused = fixture({ 118: { 2: 0 } }, async () => {
+    throw new Error("服务器拒绝请求（code=5201 args=[]）");
+  });
+  refused.context.account = { id: "test-5201" };
+  await run("videoDouble", refused);
+  assert.deepEqual(refused.calls, [expected], "5201 前只发一次真实 share 请求");
+  assert(refused.logs.some((s) => s.includes("code=5201") && s.includes("不伪造")),
+    "5201 应明确提示渠道校验视频 token");
+  await run("videoDouble", refused);
+  assert.equal(refused.calls.length, 1, "5201 后当日退避，不再重试");
+  assert(refused.logs.some((s) => s.includes("今日不再重试")), "退避应说明原因");
   const share = fixture({ 101: { 0: { 1001: { 1: 1001, 4: 1 }, 1002: { 1: 1002, 4: 2 } } } });
   await run("shareReward", share);
   assert.deepEqual(share.calls, [{ op: "usr.share", body: { shareId: 1, ext: { opType: 2, id: 1001 } } }], "培育分享只发培育中花且带opType/id，不得裸发或追加afterShare");

@@ -18,14 +18,18 @@ const isCriticalSessionError = (e) => engine.isSessionExpired(e)
 async function step(session, log, op, body = {}, tag = "") {
   try {
     const v = await session.send(op, body);
+    if (session) session.__lastStepError = null;
     const n = Object.keys(v || {}).length;
     log(`${tag || op} → ${n ? n + " 段" : "空"}`);
     return v;
   } catch (e) {
+    if (session) session.__lastStepError = String(e?.message || e);
     // 会话失效往上抛，让引擎中断本轮去重连（继续跑只会刷满同样的拒绝）
     if (isCriticalSessionError(e)) throw e;
     if (engine.isDailyLimitMsg(e?.message)) throw e;
-    log(`${tag || op} 跳过：${String(e.message).slice(0, 60)}`);
+    const gs = require("./gamestate");
+    log(`${tag || op} 跳过：${String(e.message).slice(0, 60)}`
+      + (gs.isShareVideoTokenRefusal(op, e.message) ? `；${gs.SHARE_VIDEO_TOKEN_HINT}` : ""));
     return null;
   }
 }
@@ -459,8 +463,17 @@ async function levelShare(session, log, signal, opts) {
 // 客户端 PVideoDouble._tap_btn_video → UT.share(11,{opType:1}) → usr.share。
 // 块 118 = IVideoDouble{uid:0,videoCnt:1,eTime:2,uTime:3,cTime:4}；eTime 是双倍结束毫秒。
 // c_share[11] 为每日上限 999 次；分享状态块 31.0[11] 的 recvCnt=3、uTime=6。
-registerModule("videoDouble", "双倍金币", async ({ session, log, signal, opts }) => {
+// issue #3：支付宝小游戏渠道 usr.share{shareId:11} 回 code=5201——该渠道
+// 服务端校验 playVideo 回调 token（ext.token），无真实看视频 token 必被拒，
+// 每轮重试只会刷失败。5201 后当日标记退避，次日再试一次确认是否仍拒。
+registerModule("videoDouble", "双倍金币", async ({ session, log, signal, opts, account }) => {
   if (signal?.aborted) return;
+  const rs = require("./runstate");
+  const refusedKey = account?.id ? `shareVideo5201:${account.id}:11` : null;
+  if (refusedKey && rs.isToday(refusedKey)) {
+    log("[videoDouble] 今日已被服务端以 code=5201 拒绝（疑似渠道校验视频 token），今日不再重试");
+    return;
+  }
   const state = session.loginData?.["118"];
   if (!state || typeof state !== "object") { log("[videoDouble] 无双倍金币状态，跳过"); return; }
   const now = Date.now();
@@ -471,7 +484,10 @@ registerModule("videoDouble", "双倍金币", async ({ session, log, signal, opt
   const recvCnt = Number(share["6"] ?? 0) >= today ? Number(share["3"] ?? 0) : 0;
   if (recvCnt >= 999) { log("[videoDouble] 今日双倍金币次数已满，跳过"); return; }
   const v = await step(session, log, "usr.share", { shareId: 11, ext: { opType: 1 } }, "[videoDouble] 开启双倍金币");
-  if (!v) return;
+  if (!v) {
+    if (refusedKey && /code=5201\b/.test(String(session.__lastStepError || ""))) rs.markToday(refusedKey);
+    return;
+  }
   const updatedEnd = Number(v["118"]?.["2"] ?? session.loginData?.["118"]?.["2"] ?? 0);
   if (updatedEnd > Date.now()) log(`[videoDouble] 双倍金币已开启，剩余 ${Math.ceil((updatedEnd - Date.now()) / 60000)} 分钟`);
   else log("[videoDouble] 请求已返回，未收到双倍到期时间更新");

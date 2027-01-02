@@ -36,6 +36,20 @@ function numKeys(obj) {
     .filter((n) => Number.isFinite(n) && n > 0);
 }
 
+/** usr.share 被拒 code=5201（issue #3，支付宝小游戏渠道实测）：
+ * 客户端 UT.share 对 hasVideo 的分享先走 SDK playVideo，回调带 token 后
+ * 才发 usr.share{ext:{opType,token}}；服务端在部分小游戏渠道校验该 token，
+ * 无 token 直接被拒（5201 不在客户端 c_msgCode 表内，无文案）。
+ * Android 原生渠道实测不校验、无 token 可领。本项目没有真实看视频的
+ * token，也不伪造；遇到 5201 只明确提示渠道差异，不盲目改版本号重试。 */
+const SHARE_VIDEO_TOKEN_HINT =
+  "疑似该渠道服务端校验激励视频 token（客户端 playVideo 回调的 ext.token），"
+  + "无真实看视频 token 时 usr.share 会被拒；本项目不伪造 token，"
+  + "该渠道的视频奖励需手动进游戏观看领取";
+function isShareVideoTokenRefusal(op, message) {
+  return op === "usr.share" && /code=5201\b/.test(String(message || ""));
+}
+
 /** 安全执行一步：业务拒绝只记日志不中断；会话失效直接抛出去让引擎重连 */
 async function step(session, log, op, body = {}, tag = "", timeoutMs = 12000) {
   try {
@@ -50,7 +64,8 @@ async function step(session, log, op, body = {}, tag = "", timeoutMs = 12000) {
     if (e?.code === "GS_RATE_LIMIT" || e?.code === "GATEWAY_ABORTED" || e?.code === "ABORTED") throw e;
     if (require("./engine").isSessionExpired(e)) throw e;
     if (require("./engine").isDailyLimitMsg(e?.message)) throw e;
-    log(`${tag || op} 跳过：${String(e.message).slice(0, 60)}`);
+    log(`${tag || op} 跳过：${String(e.message).slice(0, 60)}`
+      + (isShareVideoTokenRefusal(op, e.message) ? `；${SHARE_VIDEO_TOKEN_HINT}` : ""));
     return null;
   }
 }
@@ -260,7 +275,7 @@ function pickUids(arr) {
 }
 
 module.exports = {
-  sleep, stepDelay, step,
+  sleep, stepDelay, step, isShareVideoTokenRefusal, SHARE_VIDEO_TOKEN_HINT,
   block, totMap, numKeys, numEntries, pickUids,
   landMapOf, classifyLands,
   bagOf, bagCount, resOf,
