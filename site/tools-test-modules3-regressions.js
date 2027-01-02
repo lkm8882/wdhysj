@@ -488,6 +488,27 @@ async function run() {
   assert(!calls.some((c) => c.op === "actCyclicNote.directRecvTaskRwd" && c.body.taskId === 2003), "花笺真实任务 dataErr 后不得补发直领");
   assert(calls.filter((c) => c.op === "actCyclicNote.directRecvTaskRwd" && c.body.taskId === 2005).length === 2, "花笺 code=259 应每轮照旧走直领（不标记）");
 
+
+  // 活动免费礼包/商店到期收尾（2027-01-02 审计补齐）
+  const { freeActGifts, planActShopExchange } = require("./lib/modules3");
+  assert.deepEqual(freeActGifts({ tpl: { gift: [
+    { 0: 1, 2: 0, 6: 1, 7: "1,30" },        // 免费邀请函式
+    { 0: 2, 2: 160, 7: "1107,20" },          // 元宝礼包不碰
+    { 0: 3, 3: 202, 7: "1,60" },             // 充值礼包不碰
+    { 0: 4, 2: 0, 6: 1, 7: "1,10" },         // 已领满
+  ] }, giftRcd: { 4: [1, 1, 0] } }), [1], "只领价格0未领满的免费礼包");
+  const shopAct = { ems: Date.now() + 86400000, bag: { 1107: 137 }, tpl: { shops: [{ 5: [
+    [1, "1001,6", "1107,3"], [2, "7,6", "1107,3"], [3, "1002,6", "1107,3"], [4, "11,2000", "1107,1"],
+    [5, "21772,1", "1107,25", 1], // 限购种子行不碰
+    [6, "1,300", "1,50"],         // 通用货币行不碰
+  ] }] } };
+  const plan = planActShopExchange(shopAct);
+  assert.equal(plan.length, 1, "每种活动货币只计划一行");
+  assert.equal(plan[0].shopItemId, 1, "优先换加速卡行");
+  assert.equal(plan[0].count, 45, "137/3 向下取整一次换完");
+  assert.deepEqual(planActShopExchange({ ...shopAct, ems: Date.now() + 10 * 86400000 }), [], "到期窗口外不提前花活动币");
+  assert.deepEqual(planActShopExchange({ ...shopAct, bag: {} }), [], "无活动币余额不兑换");
+
   process.stdout.write("PASS: real zoo schema, miniGame type, guild land schema/filter, market names, flower art inventory, water schemas/thresholds, court guards, pearl hire shop/tier guards, control errors\n");
 }
 

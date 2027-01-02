@@ -196,9 +196,18 @@ function activeActs(session, now = Date.now()) {
       tmpType: Number(info["2"] || 0),
       name: String(t["1"] || ""),
       desc: String(t["2"] || ""),
-      // 模板明细（任务/商店/宝箱/订单原始结构）供活动探测只读记录，
-      // 判断新活动商店是免费兑换还是付费购买；不参与任何请求构造。
-      tpl: { tasks: t["6"], shops: t["8"], boxes: t["9"], orders: t["15"] },
+      // 模板明细（任务/商店/宝箱/订单/礼包/扩展原始结构）供活动探测与
+      // 通用领取判断免费礼包/商店兑换；礼包价格字段2、充值价字段3。
+      tpl: { tasks: t["6"], shops: t["8"], boxes: t["9"], gift: t["10"], ext: t["12"], orders: t["15"] },
+      // IActInfo: score=11 进度、bag=12 活动背包（活动货币余额在此，
+      // 不在用户背包块7）、boxes=13 已领宝箱、ext=14、giftRcd=15 已购礼包。
+      // 2027-01-02 实测：打call道具1034/花笺1107/冬序1808 均只在活动背包，
+      // 查用户背包恒0导致免费玩法从未执行。
+      score: Number(info["11"] || 0),
+      bag: info["12"] && typeof info["12"] === "object" ? info["12"] : {},
+      claimedBoxes: Array.isArray(info["13"]) ? info["13"].map(Number) : [],
+      ext: info["14"] && typeof info["14"] === "object" ? info["14"] : {},
+      giftRcd: info["15"] && typeof info["15"] === "object" ? info["15"] : {},
       status: Number(info["3"] || 0),
       bms, ems,
       taskCount: Array.isArray(t["6"]) ? t["6"].length : 0,

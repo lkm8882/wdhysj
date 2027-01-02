@@ -57,6 +57,10 @@ function diffActs(acts, seen, now = Date.now()) {
       boxCount: a.boxCount || 0,
       shopCount: a.shopCount || 0,
       orderCount: a.orderCount || 0,
+      // 活动进度与活动背包余额（审计免费缺口用，如商店币是否会过期浪费）
+      score: a.score || 0,
+      bag: a.bag && Object.keys(a.bag).length ? a.bag : undefined,
+      claimedBoxes: a.claimedBoxes?.length ? a.claimedBoxes : undefined,
       known,
     };
     // 未覆盖活动留描述+模板明细（价格/货币/奖励结构），供评估是否免费可做；

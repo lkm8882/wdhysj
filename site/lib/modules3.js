@@ -482,6 +482,61 @@ const FLOWER_ART_RECIPES = FLOWER_ART_ROWS.map(([itemId,vaseId,flowerIds,salePri
  *   act.recvTLAward{batchId,taskId}       领时间轴奖励
  * 服务端对不可领的返回 code 259（参数/状态错误），连续失败即视为该活动没有可领项。
  */
+/** 活动模板免费礼包：价格字段2显式为0且无充值价字段3、未领满限购。
+ *  实测广州猎德邀请函 gift[0]={2:0,6:1,7:"1,30;1001,50;11,10000"}，
+ *  act.giftBuy{batchId,giftId,count:1} 免费领到；付费礼包字段2>0（元宝）
+ *  或字段3>0（充值档）一律不碰。 */
+function freeActGifts(act) {
+  const gifts = Array.isArray(act?.tpl?.gift) ? act.tpl.gift : [];
+  const rcd = act?.giftRcd || {};
+  return gifts.filter((g) => {
+    if (!g || typeof g !== "object") return false;
+    if (Number(g["2"] ?? -1) !== 0 || Number(g["3"] || 0) > 0) return false;
+    const limit = Number(g["6"] || 0);
+    const bought = Number(rcd[String(g["0"])]?.[0] || 0);
+    return !limit || bought < limit;
+  }).map((g) => Number(g["0"])).filter((id) => id > 0);
+}
+
+/** 活动商店到期收尾兑换计划（纯函数，供测试）：
+ *  只换活动背包里已赚到的活动货币（通用货币1/7/11/1001/1002/957排除），
+ *  只换无限购普通道具行（限购种子/装扮不碰，留给用户自选），
+ *  每种货币按奖励价值/价格选一行、一次换完。商店行结构（bundle实证）：
+ *  [shopItemId,"奖励iid,数量","货币iid,价格",限购?,折扣?,"货币,折后价"?]，
+ *  有折后价取折后价。op act.buy{batchId,shopIdx:0,shopItemId,count}
+ *  2027-01-02 花笺实测成功（1107×1→金币2000，shopIdx必须0）。 */
+const ACT_SHOP_GENERIC_CURRENCY = new Set([1, 2, 7, 11, 957, 1001, 1002]);
+const ACT_SHOP_REWARD_VALUE = { 1: 100000, 1001: 3000, 1002: 1000, 957: 2000, 7: 500, 11: 1 };
+function planActShopExchange(act, now = Date.now(), windowMs = 72 * 3600 * 1000) {
+  if (!act?.ems || act.ems - now > windowMs || act.ems <= now) return [];
+  const shops = Array.isArray(act.tpl?.shops) ? act.tpl.shops : [];
+  const bag = act.bag || {};
+  const best = new Map(); // currency -> {shopItemId,count,price,reward,score}
+  for (const shop of shops) {
+    const rows = Array.isArray(shop?.["5"]) ? shop["5"] : [];
+    for (const row of rows) {
+      if (!Array.isArray(row) || row.length < 3) continue;
+      if (row[3] != null && Number(row[3]) > 0) continue; // 限购行不碰
+      const [rewardId, rewardNum] = String(row[1]).split(",").map(Number);
+      const priceStr = row[5] ? String(row[5]) : String(row[2]);
+      const [currency, price] = priceStr.split(",").map(Number);
+      if (!currency || !price || ACT_SHOP_GENERIC_CURRENCY.has(currency)) continue;
+      const balance = Number(bag[String(currency)] || 0);
+      if (balance < price) continue;
+      const value = (ACT_SHOP_REWARD_VALUE[rewardId] || 5) * (rewardNum || 1);
+      const score = value / price;
+      const prev = best.get(currency);
+      if (!prev || score > prev.score) {
+        best.set(currency, {
+          currency, shopItemId: Number(row[0]), price, rewardId,
+          count: Math.min(999, Math.floor(balance / price)), score,
+        });
+      }
+    }
+  }
+  return [...best.values()].filter((p) => p.shopItemId > 0 && p.count > 0);
+}
+
 async function collectActRewards(session, log, opts, act, maxTry = 60) {
   const bid = act.batchId;
   let got = 0;
@@ -546,6 +601,32 @@ async function collectActRewards(session, log, opts, act, maxTry = 60) {
     await sleep(Math.min(stepDelay(opts), 400));
   }
 
+  // 免费礼包（价格0，如邀请函）：act.giftBuy 一次领完，未领才发
+  for (const giftId of freeActGifts(act)) {
+    try {
+      const v = await session.send("act.giftBuy", { batchId: bid, giftId, count: 1 }, 8000);
+      if (v && Object.keys(v).length) { got++; log(`[活动] ${act.name}（${bid}）免费礼包 ${giftId} 已领`); }
+    } catch (e) { rethrowControlError(e); }
+    await sleep(Math.min(stepDelay(opts), 500));
+  }
+
+  // 活动商店到期收尾：72h内到期且活动背包有已赚货币时换普通道具，
+  // 每种货币一包；失败不重试（防重复花费，下轮余额复核后再判）。
+  for (const plan of planActShopExchange(act)) {
+    try {
+      const v = await session.send("act.buy",
+        { batchId: bid, shopIdx: 0, shopItemId: plan.shopItemId, count: plan.count }, 8000);
+      if (v && Object.keys(v).length) {
+        got++;
+        log(`[活动] ${act.name}（${bid}）商店收尾兑换 货币${plan.currency}×${plan.price * plan.count}→道具${plan.rewardId}（${plan.count}次）`);
+      }
+    } catch (e) {
+      rethrowControlError(e);
+      log(`[活动] ${act.name}（${bid}）商店兑换跳过：${String(e.message).slice(0, 40)}`);
+    }
+    await sleep(Math.min(stepDelay(opts), 500));
+  }
+
   // 活动任务视频奖：折纸5201→share24、烹饪5202→share33、迎新接福5203→share37，
   // 客户端 PActTaskCell 仅 phase=2（活动进行中）发 UT.share(id,{opType:1,batchId})，
   // 每日 1 次，奖活动道具+水滴。当前无此三类活动时不发，活动期自动领取。
@@ -593,7 +674,8 @@ registerModule("actGeneric", "活动通用领取", async ({ session, log, signal
     // 无任务进度记录且无宝箱的活动（多为付费商店/礼包/抽奖）多半没有免费可领项，
     // 但记录可能只是还没下发：先 refreshTask 一次再判定，刷新后仍无记录才跳过并记空缓存
     //（旧实现直接跳过会漏领；无条件全套试探单轮平均 102 秒，故仍靠空缓存限频）。
-    const noRcds = () => !gs.actTaskRcds(session, a.batchId).length && !a.boxCount;
+    const noRcds = () => !gs.actTaskRcds(session, a.batchId).length && !a.boxCount
+      && !freeActGifts(a).length && !planActShopExchange(a).length;
     try { await session.send("act.refreshTask", { batchId: a.batchId }, 8000); } catch (e) { rethrowControlError(e); /* 无任务的活动 */ }
     if (noRcds()) { rs.mark(cacheKey); continue; }
     const got = await collectActRewards(session, log, opts, a);
@@ -844,6 +926,10 @@ function actCallStates(session, now = Date.now()) {
       phase, bms, ems, candidates,
       chosen: Number(info["14"]?.["104"]?.["0"] || 0),
       drTime: info["14"]?.["119"]?.["3"] || 0,
+      // 活动背包（info12）：1034荧光棒/1118紫米币在此，不在用户背包
+      bag: info["12"] && typeof info["12"] === "object" ? info["12"] : {},
+      tpl: { shops: tmp["8"], gift: tmp["10"] },
+      giftRcd: info["15"] && typeof info["15"] === "object" ? info["15"] : {},
       likeCountMap: blk["101"]?.["3"] || {},
       score: Number(info["11"] || 0), boxes,
       totalCount: Number(totalList.find((r) => Number(r?.["0"]) === Number(bid))?.["1"] || 0),
@@ -870,15 +956,22 @@ registerModule("actFlowerBattle", "花战打call", async ({ session, log, signal
       await collectActRewards(session, log, opts, yz);
       yz = actCallStates(session).yz || yz;
       const dr = yz.drTime ? new Date(yz.drTime) : null;
-      if (!dr || dr.toDateString() !== new Date().toDateString()) {
+      // drTime 实测长期不更新、dailyRecv 每轮空响应（近3天每账号上千次）：
+      // 当日只发一次（runstate 标记），次日再试。
+      const rsYz = require("./runstate");
+      const drKey = `yzDailyRecv:${bid}`;
+      if ((!dr || dr.toDateString() !== new Date().toDateString()) && !rsYz.isToday(drKey)) {
+        rsYz.markToday(drKey);
         await step(session, log, "actYzCall.dailyRecv", { batchId: bid }, "[打call] 每日领取");
         await sleep(stepDelay(opts));
+        yz = actCallStates(session).yz || yz;
       }
       if (yz.phase === 2) {
         // 道具来源：c_actYzCall $itemID=1034，dailyRecv 每日+$dailyGetItem[1034,3]
         // （$dailyMaxItem=20），draw 每 count 耗 $supportCost[1034,1]，奖 1118×100。
-        // 先看背包余额再打，余额 0 不盲发 draw（旧实现每轮撞 $item_noEnough）。
-        const itemCnt = gs.bagCount(session, 1034);
+        // 先看活动背包余额再打（1034在info12活动背包，查用户背包恒0，
+        // 2027-01-02实测双账号活动背包1034均为0、1118为3500/0）。
+        const itemCnt = Number(yz.bag?.["1034"] || 0);
         if (itemCnt <= 0) {
           log("[打call] 道具1034余额 0（每日领取已领/已用完），本轮不打call");
         } else {
@@ -3770,3 +3863,5 @@ registerModule("dailyDigest", "每日简报", async ({ session, log }) => {
   const pending = Number(gs.block(session, 127)?.["1"]?.["2"] || 0);
   log(`[简报] 地块 成熟${mature}/生长${growing}/空${empty}，水滴 ${gs.bagCount(session, 7)}，花市待收 ${pending}`);
 });
+
+module.exports = { freeActGifts, planActShopExchange };
